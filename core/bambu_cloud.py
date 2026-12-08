@@ -1,10 +1,15 @@
 import requests
 import json
+import time
 import webbrowser
 import http.server
 import socketserver
 import threading
 import urllib.parse
+
+
+class _ReusableTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
 
 class BambuCloudAPI:
     def __init__(self):
@@ -68,31 +73,33 @@ class BambuCloudAPI:
         except:
             return False, "Netzwerkfehler"
 
-    def login_via_browser(self, callback_success):
+    def login_via_browser(self, callback_success, port=8080, timeout_sec=300, open_browser=True):
         """Startet den OAuth-Flow über den System-Browser (Der echte Bambu Studio Link)."""
-        PORT = 8080
-        
         login_url = "https://bambulab.com/de-de/sign-in?from=studio&source=portal&to=https%3A%2F%2Fbambulab.com%2Fsign-in%2Fcallback%3Fsource%3Dportal%26locale%3Dde%26redirect_url%3Dhttp%253A%252F%252Flocalhost%253A8080%26openBy%3Dsuite%26from%3Dstudio"
         
         auth_result = {}
+        server_ready = threading.Event()
         
         class OAuthHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                query = urllib.parse.urlparse(self.path).query
-                params = urllib.parse.parse_qs(query)
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/favicon.ico":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+
+                params = urllib.parse.parse_qs(parsed.query)
                 
                 # FIX: Wir lauschen jetzt auch auf "access_token" (mit Unterstrich)!
                 if any(k in params for k in ["token", "ticket", "code", "accessToken", "access_token"]):
                     auth_result["data"] = params
                     self.send_response(200)
-                    self.send_header("Content-type", "text/html")
+                    self.send_header("Content-type", "text/html; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(b"<html><body style='font-family:sans-serif;text-align:center;padding-top:50px;'>")
                     self.wfile.write(b"<h1 style='color:#2ecc71;'>VibeSpool Login erfolgreich!</h1>")
                     self.wfile.write(b"<p>Du kannst dieses Fenster jetzt schliessen und zu VibeSpool zurueckkehren.</p>")
                     self.wfile.write(b"</body></html>")
-                    
-                    threading.Thread(target=self.server.shutdown).start()
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -100,26 +107,41 @@ class BambuCloudAPI:
             def log_message(self, format, *args): return
 
         def run_server():
-            with socketserver.TCPServer(("localhost", PORT), OAuthHandler) as httpd:
-                self.server_running = True
-                httpd.handle_request() 
-                
-                if "data" in auth_result:
-                    params = auth_result["data"]
-                    # FIX: Holt den Token nun priorisiert unter "access_token"
-                    token = params.get("access_token", params.get("token", params.get("ticket", params.get("accessToken", params.get("code", [None])))))[0]
-                    
-                    if token:
-                        self.token = token
-                        self.session.headers.update({"Authorization": f"Bearer {self.token}"})
-                        callback_success(True, token)
-                    else:
-                        callback_success(False, "Kein Ticket oder Token im Redirect gefunden.")
-                else:
-                    callback_success(False, "Login abgebrochen.")
+            try:
+                with _ReusableTCPServer(("localhost", port), OAuthHandler) as httpd:
+                    httpd.timeout = 1.0
+                    self.server_running = True
+                    server_ready.set()
+                    deadline = time.monotonic() + timeout_sec
+                    while "data" not in auth_result and self.server_running and time.monotonic() < deadline:
+                        httpd.handle_request()
+            except OSError as e:
+                server_ready.set()
+                callback_success(False, f"Lokaler Login-Port {port} nicht verfügbar: {e}")
+                return
+            finally:
+                self.server_running = False
 
-        webbrowser.open(login_url)
-        threading.Thread(target=run_server, daemon=True).start()
+            if "data" in auth_result:
+                params = auth_result["data"]
+                # FIX: Holt den Token nun priorisiert unter "access_token"
+                token = params.get("access_token", params.get("token", params.get("ticket", params.get("accessToken", params.get("code", [None])))))[0]
+                
+                if token:
+                    self.token = token
+                    self.session.headers.update({"Authorization": f"Bearer {self.token}"})
+                    callback_success(True, token)
+                else:
+                    callback_success(False, "Kein Ticket oder Token im Redirect gefunden.")
+            else:
+                callback_success(False, "Login abgebrochen oder Zeitüberschreitung.")
+
+        t = threading.Thread(target=run_server, daemon=True)
+        t.start()
+        server_ready.wait(timeout=2.0)
+        if open_browser:
+            webbrowser.open(login_url)
+        return t
 
     def fetch_print_history(self, limit=10):
         if not self.token: return False, "Nicht eingeloggt."

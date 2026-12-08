@@ -1,6 +1,9 @@
 import os
 import json
+import logging
 from core.utils import load_json, save_json
+
+logger = logging.getLogger("vibespool.data_manager")
 
 class DataManager:
     def __init__(self, default_settings):
@@ -26,8 +29,10 @@ class DataManager:
                     break
             
             if not os.path.exists(self.base_dir):
-                try: os.makedirs(self.base_dir)
-                except: pass
+                try:
+                    os.makedirs(self.base_dir)
+                except OSError as e:
+                    logger.warning("Konnte Basisverzeichnis '%s' nicht anlegen: %s", self.base_dir, e)
 
         self.settings_file = os.path.join(self.base_dir, "settings.json")
         
@@ -36,20 +41,25 @@ class DataManager:
         custom_db_path = _temp_set.get("custom_db_path", "")
         
         if custom_db_path and os.path.exists(custom_db_path):
-            self.data_file = os.path.join(custom_db_path, "inventory.json")
-            self.spools_file = os.path.join(custom_db_path, "spools.json")
-            self.jobs_file = os.path.join(custom_db_path, "print_jobs.json") # NEU
-            self.projects_file = os.path.join(custom_db_path, "projects.json") # NEU
+            self.db_dir = custom_db_path
         else:
-            self.data_file = os.path.join(self.base_dir, "inventory.json")
-            self.spools_file = os.path.join(self.base_dir, "spools.json")
-            self.jobs_file = os.path.join(self.base_dir, "print_jobs.json") # NEU
-            self.projects_file = os.path.join(self.base_dir, "projects.json") # NEU
+            self.db_dir = self.base_dir
+
+        self.data_file = os.path.join(self.db_dir, "inventory.json")
+        self.spools_file = os.path.join(self.db_dir, "spools.json")
+        self.jobs_file = os.path.join(self.db_dir, "print_jobs.json")
+        self.projects_file = os.path.join(self.db_dir, "projects.json")
+        self.snapshots_file = os.path.join(self.db_dir, "ams_snapshots.json")
+
+        self._ams_snapshots_cache = None
+        self._last_ams_snapshot = None
 
         self.images_dir = os.path.join(os.path.dirname(self.jobs_file), "job_images")
         if not os.path.exists(self.images_dir):
-            try: os.makedirs(self.images_dir, exist_ok=True)
-            except: pass
+            try:
+                os.makedirs(self.images_dir, exist_ok=True)
+            except OSError as e:
+                logger.warning("Konnte Bilderverzeichnis '%s' nicht anlegen: %s", self.images_dir, e)
 
     def get_images_dir(self):
         if not hasattr(self, "images_dir") or not self.images_dir:
@@ -66,6 +76,8 @@ class DataManager:
         return self.images_dir
 
     def load_all(self, default_settings):
+        self._ams_snapshots_cache = None
+        self._last_ams_snapshot = None
         settings = load_json(self.settings_file, default_settings)
         
         # Migrations-Logik für Multi-Drucker
@@ -93,11 +105,37 @@ class DataManager:
         inventory = load_json(self.data_file, [])
         return inventory, settings, spools
 
+    def load_ams_snapshots(self, force_reload=False):
+        """Lädt die AMS-Zeitmaschinen-Snapshots aus dem RAM-Cache (mit Fallback auf alten base_dir-Pfad)."""
+        if not force_reload and self._ams_snapshots_cache is not None:
+            return self._ams_snapshots_cache
+
+        snaps = {}
+        target_file = getattr(self, "snapshots_file", os.path.join(self.base_dir, "ams_snapshots.json"))
+        legacy_file = os.path.join(self.base_dir, "ams_snapshots.json")
+
+        read_path = target_file if os.path.exists(target_file) else (legacy_file if os.path.exists(legacy_file) else None)
+        if read_path:
+            try:
+                with open(read_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        snaps = loaded
+            except Exception as e:
+                logger.warning("Konnte ams_snapshots.json nicht laden (%s): %s", read_path, e)
+
+        self._ams_snapshots_cache = snaps
+        if snaps:
+            last_key = sorted(snaps.keys())[-1]
+            self._last_ams_snapshot = snaps[last_key]
+        else:
+            self._last_ams_snapshot = None
+        return self._ams_snapshots_cache
+
     def save_inventory(self, inventory):
-        # --- NEU: Smart AMS Snapshot (Die Zeitmaschine) ---
+        # --- Smart AMS Snapshot (Die Zeitmaschine) mit In-Memory-Cache ---
         import datetime
-        import os
-        import json
+
         snapshot = {}
         for item in inventory:
             t_val = str(item.get("type", ""))
@@ -108,37 +146,24 @@ class DataManager:
                 key = f"EXT_{t_val}"
                 if key not in snapshot:
                     snapshot[key] = str(item.get("id"))
-                
-        # FIX: "if snapshot:" entfernt! Er speichert jetzt auch, wenn das AMS komplett leer ist.
-        snap_file = os.path.join(self.base_dir, "ams_snapshots.json")
+
+        snap_file = getattr(self, "snapshots_file", os.path.join(self.base_dir, "ams_snapshots.json"))
         try:
-            snaps = {}
-            if os.path.exists(snap_file):
-                with open(snap_file, "r") as f:
-                    snaps = json.load(f)
-            
-            # Nur speichern wenn sich wirklich etwas am AMS geändert hat (vermeidet Spam)
-            last_snap = None
-            if snaps:
-                last_snap_key = sorted(snaps.keys())[-1]
-                last_snap = snaps[last_snap_key]
-            
-            if last_snap != snapshot:
+            snaps = self.load_ams_snapshots()
+            if self._last_ams_snapshot != snapshot:
                 now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                snaps[now_str] = snapshot
-                
-                # Behalte immer nur die letzten 200 Ereignisse im Gedächtnis
+                snaps[now_str] = dict(snapshot)
+
                 if len(snaps) > 200:
                     keys_to_keep = sorted(snaps.keys())[-200:]
                     snaps = {k: snaps[k] for k in keys_to_keep}
-                    
-                with open(snap_file, "w") as f:
-                    json.dump(snaps, f, indent=4)
-        except Exception as e: 
-            print(f"Zeitmaschinen-Fehler: {e}")
-        # --- ENDE NEU ---
-        
-        from core.utils import save_json
+
+                self._ams_snapshots_cache = snaps
+                self._last_ams_snapshot = dict(snapshot)
+                save_json(snap_file, snaps)
+        except Exception as e:
+            logger.error("Zeitmaschinen-Fehler beim Speichern von ams_snapshots.json: %s", e)
+
         save_json(self.data_file, inventory)
 
     def save_settings(self, settings):
@@ -175,8 +200,8 @@ class DataManager:
                 material = i.get('material', '')
                 if s and s not in f"{id_val} {brand} {color} {material}".lower():
                     continue
-            except:
-                pass
+            except Exception as e:
+                logger.debug("Suchfilter-Fehler bei Spule %s: %s", i.get('id'), e)
             
             result.append(i)
         return result

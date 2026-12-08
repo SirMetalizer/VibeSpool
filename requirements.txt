@@ -1,0 +1,7 @@
+pillow>=11.0.0,<12.4.0
+qrcode
+paho-mqtt
+opencv-python
+pyzbar
+pystray
+requests

@@ -1,6 +1,6 @@
 # 🧵 VibeSpool - Das smarte Filament-Management-System
 
-![Version](https://img.shields.io/badge/version-2.5.1-blue.svg)
+![Version](https://img.shields.io/badge/version-2.6.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -9,10 +9,18 @@
 <img width="1924" height="1044" alt="VibeSpool Main Dashboard" src="https://github.com/user-attachments/assets/7234891c-0458-478b-8c5a-7d9e6cd184cb" />
 ---
 
-## 🆕 Was ist neu in Version 2.5.1? ("Filamenttrockner & Multi-Drucker Cloud Smart-Match Update")
-Dieses Update optimiert das Buchen von Materialverbrauch aus der Bambu Cloud für Zweitdrucker und externe Zuführungen (z. B. Filamenttrockner), verbessert die Übersicht im Projektplaner und behebt einen PyInstaller-Sicherheitsfehler beim Auto-Updater!
+## 🆕 Was ist neu in Version 2.6.0? ("Cloud-Sammel-Abzug, Mobile Action-Mode & Trocknungs-Pro Update")
+Dieses große Feature-, Performance- und Sicherheits-Update hebt Cloud-Sync, Smartphone-Bedienung, Filamenttrocknung und Datensicherheit auf das nächste Level!
 
-### ✨ Die Highlights in v2.5.1:
+### ✨ Die Highlights in v2.6.0:
+
+* **☁️ Cloud-Sammel-Abzug & Mehrfach-Ignorieren:** In der Bambu-Cloud-Historie mehrere Druckaufträge gleichzeitig markieren (`Strg`/`Shift`, `Strg+A` oder `☑️ Alle offenen`) und in einem scrollbaren **Sammel-Abzug Side-Panel** (mit Smart-Match, globalem Quellen-Override & Undo) auf einmal abziehen oder gebündelt ignorieren.
+* **📱 Mobile Companion Action-Mode & Sicherheit:** Gehärteter Mobile-Server mit Session-Token im QR-Code und `POST /action`; direkt am Handy **⚖️ Schnell-Wiegen (Brutto)**, **⚡ 1-Tap-Umbuchung** (Trockner-Direkttausch, AMS 1–4, Lager, Leer) und **📋 Offline-Bestandssuche**.
+* **🔥 Trocknungs- & Feuchtigkeits-Tracker mit eigenen Defaults:** Frei konfigurierbare Material-Trocknungsprofile (Temp, Dauer, Intervall, Hygroskopie-Warnung) unter `⚙️ Optionen → 🔥 Trocknung` sowie direkt im Timer-Dialog (*„Als neuen Standard speichern“*), inkl. aktivem Trockner-Timer, Abschluss-Toast und Hover-Tooltips im Regal.
+* **🖱️ Massenbearbeitung & selektiver Label-PDF-Export:** Mehrere Spulen in der Haupttabelle per Bulk-Menü gemeinsam ins Lager verschieben, als getrocknet markieren, auf die Einkaufsliste setzen, löschen oder direkt als **selektives Etiketten-PDF** exportieren; Label Creator jetzt inkl. Mehrfachauswahl und Text-Kürzung (`…`).
+* **⚡ Performance, Rolling-Backup & Datensicherheit:** Echtes atomares JSON-Speichern (`NamedTemporaryFile` + `fsync` + `os.replace`), automatisches tägliches Rolling-Backup (7 Tage in `backups/`), vollständiger Backup-Export (inkl. Projekte, Modellbilder & optionalem Geheimnis-Filter), flackerfreies Analytics-Dashboard, AMS-Snapshot-Cache sowie wichtige Fixes (Moonraker-Sync, Regal-Spalten-Neustart-Bug, Bambu-OAuth, macOS-Support).
+
+### ✨ Highlights aus Version 2.5.1:
 
 * **🔥 Intelligente Filamenttrockner- & Zweitdrucker-Erkennung (Cloud Smart-Match):** Druckaufträge auf Druckern ohne AMS (oder über externe Zuführung wie den `Filamenttrockner`) werden in der Bambu Cloud nicht mehr fälschlicherweise auf `AMS 1 Slot 1` (Rolle 1-1) gemappt, sondern wählen automatisch die Spule aus dem zugewiesenen Trockner/Lagerort.
 * **🖨️ Schnellauswahl „Drucker / Material-Quelle“ mit Auto-Memory:** Direkt im Cloud Smart-Match kann der Drucker oder ein externer Ort (`📍 Direkt aus: Filamenttrockner`) gewählt werden – VibeSpool merkt sich die Zuordnung anhand der Cloud-Geräte-ID (`deviceId`) dauerhaft für alle künftigen Drucke dieses Druckers!

@@ -3,16 +3,6 @@ import tkinter as tk
 from unittest.mock import MagicMock, patch
 from core.print_queue import PrintQueueDialog, JobDeductionDialog
 
-@pytest.fixture(scope="module")
-def tk_root():
-    root = tk.Tk()
-    root.withdraw()
-    yield root
-    try:
-        root.destroy()
-    except Exception:
-        pass
-
 @pytest.fixture
 def mock_app():
     app = MagicMock()

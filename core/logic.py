@@ -1,5 +1,8 @@
 import json
+import logging
 import urllib.request
+
+logger = logging.getLogger("vibespool.logic")
 
 def parse_ver(v):
     """Parses a version string into a list of integers for comparison."""
@@ -15,7 +18,7 @@ def calculate_net_weight(gross, spool_id, spools, custom_empty=None):
         # 2. Prio: Datenbank der Leerspulen
         s = next((s for s in spools if str(s['id']) == str(spool_id)), None)
         return max(0, int(g - (s['weight'] if s else 0)))
-    except:
+    except (ValueError, TypeError):
         return 0
 
 def check_for_updates(github_repo, current_version):
@@ -29,8 +32,8 @@ def check_for_updates(github_repo, current_version):
             
             if download_url and parse_ver(latest_tag) > parse_ver(current_version):
                 return latest_tag, download_url
-    except:
-        pass
+    except Exception as e:
+        logger.debug("Update-Prüfung fehlgeschlagen: %s", e)
     return None
 
 def get_latest_exe_asset(github_repo):
@@ -44,8 +47,8 @@ def get_latest_exe_asset(github_repo):
                 name = asset.get("name", "")
                 if name.endswith(".exe"):
                     return name, asset.get("browser_download_url")
-    except:
-        pass
+    except Exception as e:
+        logger.debug("Release-Asset-Abfrage fehlgeschlagen: %s", e)
     return None, None
 
 def parse_shelves_string(shelves_str):

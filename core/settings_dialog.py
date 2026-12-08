@@ -6,6 +6,7 @@ import os
 import re
 from core.utils import center_window, ScrollableFrame
 from core.logic import parse_shelves_string, serialize_shelves
+from core.drying import get_default_drying_profiles, get_effective_drying_profiles
 from core.constants import (
     DEFAULT_SETTINGS, MATERIALS, SUBTYPES, COMMON_COLORS, THEMES,
     COLOR_ACCENT, COLOR_DELETE, FONT_MAIN, FONT_BOLD
@@ -379,6 +380,160 @@ class SettingsDialog(tk.Toplevel):
         create_list_manager(list_container, "Farben", "colors", DEFAULT_SETTINGS["colors"])
         create_list_manager(list_container, "Effekt / Typ", "subtypes", DEFAULT_SETTINGS["subtypes"])
         create_list_manager(list_container, "Hersteller", "brands", DEFAULT_SETTINGS["brands"])
+
+        # TAB 6: TROCKNUNG (Individuelle Trocknungs-Defaults je Material)
+        tab_dry = ttk.Frame(self.nb, padding=15)
+        self.nb.add(tab_dry, text="🔥 Trocknung")
+
+        ttk.Label(tab_dry, text="Standard-Trocknungsprofile je Material", font=FONT_BOLD).pack(anchor="w")
+        ttk.Label(
+            tab_dry,
+            text="Definiere hier deine eigenen Standardwerte für Temperatur, Trocknungsdauer, Intervall und Feuchtigkeits-Warnung.",
+            foreground="gray",
+        ).pack(anchor="w", pady=(2, 8))
+
+        self.drying_profiles_edit = get_effective_drying_profiles(self.settings.get("drying_profiles"))
+
+        dry_tree_frm = ttk.Frame(tab_dry)
+        dry_tree_frm.pack(fill="both", expand=True, pady=(0, 8))
+
+        dry_cols = ("mat", "temp", "hours", "interval", "hygro")
+        self.dry_tree = ttk.Treeview(dry_tree_frm, columns=dry_cols, show="headings", height=9, selectmode="browse")
+        self.dry_tree.heading("mat", text="Material")
+        self.dry_tree.heading("temp", text="Temp (°C)")
+        self.dry_tree.heading("hours", text="Dauer (Std)")
+        self.dry_tree.heading("interval", text="Intervall (Tage)")
+        self.dry_tree.heading("hygro", text="Warnung bei Neu")
+
+        self.dry_tree.column("mat", width=150, anchor="w")
+        self.dry_tree.column("temp", width=95, anchor="center")
+        self.dry_tree.column("hours", width=95, anchor="center")
+        self.dry_tree.column("interval", width=115, anchor="center")
+        self.dry_tree.column("hygro", width=130, anchor="center")
+
+        dry_scroll = ttk.Scrollbar(dry_tree_frm, orient="vertical", command=self.dry_tree.yview)
+        self.dry_tree.configure(yscrollcommand=dry_scroll.set)
+        self.dry_tree.pack(side="left", fill="both", expand=True)
+        dry_scroll.pack(side="right", fill="y")
+
+        # Bearbeitungsformular unterhalb der Tabelle
+        dry_edit_frm = ttk.LabelFrame(tab_dry, text="Profil bearbeiten / neu anlegen", padding=10)
+        dry_edit_frm.pack(fill="x", pady=(4, 0))
+
+        row1 = ttk.Frame(dry_edit_frm)
+        row1.pack(fill="x", pady=3)
+        ttk.Label(row1, text="Material:").pack(side="left")
+        self.ent_dry_mat = ttk.Combobox(row1, values=self.list_vars["materials"], width=14)
+        self.ent_dry_mat.pack(side="left", padx=(4, 12))
+
+        ttk.Label(row1, text="Temp (°C):").pack(side="left")
+        self.ent_dry_temp = ttk.Entry(row1, width=6)
+        self.ent_dry_temp.pack(side="left", padx=(4, 12))
+
+        ttk.Label(row1, text="Dauer (Std):").pack(side="left")
+        self.ent_dry_hours = ttk.Entry(row1, width=6)
+        self.ent_dry_hours.pack(side="left", padx=(4, 12))
+
+        ttk.Label(row1, text="Intervall (Tage):").pack(side="left")
+        self.ent_dry_interval = ttk.Entry(row1, width=6)
+        self.ent_dry_interval.pack(side="left", padx=(4, 0))
+
+        row2 = ttk.Frame(dry_edit_frm)
+        row2.pack(fill="x", pady=(6, 2))
+        self.var_dry_hygro = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            row2,
+            text="💧 Hygroskopisch (Warnung anzeigen, wenn noch nie getrocknet)",
+            variable=self.var_dry_hygro,
+        ).pack(side="left")
+
+        row3 = ttk.Frame(dry_edit_frm)
+        row3.pack(fill="x", pady=(8, 0))
+
+        def refresh_dry_tree():
+            self.dry_tree.delete(*self.dry_tree.get_children())
+            for mat_name in sorted(self.drying_profiles_edit.keys(), key=str.lower):
+                cfg = self.drying_profiles_edit[mat_name]
+                self.dry_tree.insert(
+                    "",
+                    "end",
+                    iid=mat_name,
+                    values=(
+                        mat_name,
+                        f"{cfg['temp']} °C",
+                        f"{cfg['hours']:g} h",
+                        f"{cfg['interval_days']} Tage",
+                        "Ja 💧" if cfg.get("hygroscopic") else "Nein",
+                    ),
+                )
+
+        def on_dry_select(event=None):
+            sel = self.dry_tree.selection()
+            if not sel:
+                return
+            mat_name = sel[0]
+            cfg = self.drying_profiles_edit.get(mat_name)
+            if not cfg:
+                return
+            self.ent_dry_mat.set(mat_name)
+            self.ent_dry_temp.delete(0, tk.END)
+            self.ent_dry_temp.insert(0, str(cfg["temp"]))
+            self.ent_dry_hours.delete(0, tk.END)
+            self.ent_dry_hours.insert(0, f"{cfg['hours']:g}")
+            self.ent_dry_interval.delete(0, tk.END)
+            self.ent_dry_interval.insert(0, str(cfg["interval_days"]))
+            self.var_dry_hygro.set(bool(cfg.get("hygroscopic", False)))
+
+        def save_dry_profile():
+            mat_name = self.ent_dry_mat.get().strip()
+            if not mat_name:
+                messagebox.showwarning("Eingabe fehlt", "Bitte ein Material angeben.", parent=self)
+                return
+            try:
+                temp_val = int(float(self.ent_dry_temp.get().strip().replace(",", ".")))
+                hours_val = float(self.ent_dry_hours.get().strip().replace(",", "."))
+                interval_val = int(float(self.ent_dry_interval.get().strip().replace(",", ".")))
+                if temp_val <= 0 or hours_val <= 0 or interval_val <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning(
+                    "Ungültige Werte",
+                    "Bitte gültige positive Zahlen für Temperatur, Dauer und Intervall eingeben.",
+                    parent=self,
+                )
+                return
+
+            # Bestehenden Key case-insensitiv ersetzen, damit keine Duplikate entstehen
+            existing_key = next((k for k in self.drying_profiles_edit if k.upper() == mat_name.upper()), mat_name)
+            self.drying_profiles_edit[existing_key] = {
+                "temp": temp_val,
+                "hours": round(hours_val, 1),
+                "interval_days": interval_val,
+                "hygroscopic": self.var_dry_hygro.get(),
+            }
+            refresh_dry_tree()
+            self.dry_tree.selection_set(existing_key)
+
+        def delete_dry_profile():
+            sel = self.dry_tree.selection()
+            if not sel:
+                return
+            mat_name = sel[0]
+            if mat_name in self.drying_profiles_edit:
+                del self.drying_profiles_edit[mat_name]
+                refresh_dry_tree()
+
+        def reset_dry_profiles():
+            if messagebox.askyesno("Standardwerte", "Alle Trocknungsprofile auf Standardwerte zurücksetzen?", parent=self):
+                self.drying_profiles_edit = get_default_drying_profiles()
+                refresh_dry_tree()
+
+        self.dry_tree.bind("<<TreeviewSelect>>", on_dry_select)
+        ttk.Button(row3, text="💾 Profil übernehmen", command=save_dry_profile, style="Accent.TButton").pack(side="left", padx=(0, 6))
+        ttk.Button(row3, text="🗑️ Löschen", command=delete_dry_profile).pack(side="left", padx=(0, 6))
+        ttk.Button(row3, text="🔄 Standardwerte", command=reset_dry_profiles).pack(side="right")
+
+        refresh_dry_tree()
         
         self.nb.select(start_tab)
 
@@ -702,7 +857,8 @@ class SettingsDialog(tk.Toplevel):
                 "materials": self.list_vars["materials"],
                 "colors": self.list_vars["colors"],
                 "subtypes": self.list_vars["subtypes"],
-                "brands": self.list_vars["brands"]
+                "brands": self.list_vars["brands"],
+                "drying_profiles": dict(self.drying_profiles_edit),
             })
             
             self.settings["settings_dialog_geometry"] = self.geometry()

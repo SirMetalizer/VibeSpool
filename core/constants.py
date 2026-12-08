@@ -1,6 +1,6 @@
 # core/constants.py
 
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.6.0"
 GITHUB_REPO = "SirMetalizer/VibeSpool"
 
 DEFAULT_SETTINGS = {
@@ -34,7 +34,8 @@ DEFAULT_SETTINGS = {
     "visible_columns": ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "status"],
     "use_projects": False,
     "label_width_mm": 80,
-    "label_height_mm": 40
+    "label_height_mm": 40,
+    "drying_profiles": {}
 }
 
 MATERIALS = ["PLA", "PLA+", "PETG", "ABS", "ASA", "TPU", "PC", "PA-CF", "PVA", "Sonstiges"]

@@ -1,15 +1,39 @@
 name: Build VibeSpool Apps
 
 on:
+  push:
+    branches: [main, master]
+  pull_request:
   release:
     types: [published]
   workflow_dispatch: # Erlaubt den manuellen Start über einen Button!
 
 permissions:
-  contents: write 
+  contents: write
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+    - name: Code auschecken
+      uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+
+    - name: Python einrichten
+      uses: actions/setup-python@39cd14951b08e74b54015e9e001cdefcf80e669f # v5.1.1
+      with:
+        python-version: '3.11'
+
+    - name: Test-Abhängigkeiten installieren
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements-dev.txt
+
+    - name: Unit-Tests ausführen (pytest)
+      run: pytest -v
+
   build:
+    needs: test
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -32,7 +56,7 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         python -m pip uninstall -y pillow PIL || true
-        python -m pip install --no-cache-dir --upgrade --force-reinstall "pillow>=11.0.0,<12.4.0" qrcode pyinstaller paho-mqtt opencv-python pyzbar pystray requests customtkinter
+        python -m pip install --no-cache-dir --upgrade --force-reinstall -r requirements-dev.txt
         python -c "from PIL import Image; print('Verified Pillow version:', Image.__version__)"
 
     - name: EXE bauen (Windows)
@@ -52,7 +76,7 @@ jobs:
     - name: APP bauen und zippen (Mac)
       if: matrix.os == 'macos-latest'
       run: |
-        pyinstaller --clean --noconsole --windowed --hidden-import cv2 --hidden-import pystray --collect-all PIL --collect-all pyzbar --name "VibeSpool_Mac" filament_gui.py
+        pyinstaller --clean --noconsole --windowed --hidden-import cv2 --hidden-import pystray --collect-all PIL --collect-all pyzbar --add-data "core/*.ico:core" --add-data "core/*.png:core" --name "VibeSpool_Mac" filament_gui.py
         cd dist
         zip -r VibeSpool_Mac.zip VibeSpool_Mac.app
 

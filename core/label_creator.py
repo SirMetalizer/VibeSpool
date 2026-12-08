@@ -5,6 +5,30 @@ from PIL import Image, ImageTk, ImageDraw, ImageFont
 from qrcode.image.pil import PilImage
 from core.utils import center_window, get_colors_from_text
 
+def _truncate_text(draw, text, font, max_width):
+    """Kürzt Text mit Ellipsis (…), wenn er breiter als max_width Pixel ist."""
+    text = str(text or "")
+    if max_width <= 0 or not text:
+        return text
+    try:
+        if draw.textlength(text, font=font) <= max_width:
+            return text
+        ellipsis = "…"
+        lo, hi = 0, len(text)
+        best = ellipsis
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = text[:mid].rstrip() + ellipsis
+            if draw.textlength(candidate, font=font) <= max_width:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+    except Exception:
+        return text
+
+
 def create_label_image(item, width_mm, height_mm, colors_settings=None):
     width_px = int(width_mm * 10)
     height_px = int(height_mm * 10)
@@ -62,32 +86,34 @@ def create_label_image(item, width_mm, height_mm, colors_settings=None):
     
     if is_horizontal:
         x_text = qr_size + 2 * margin
-        draw.text((x_text, int(30 * scale)), f"{brand} {mat}", fill="black", font=font_title)
-        draw.text((x_text, int(100 * scale)), f"{color}", fill="#333333", font=font_sub)
-        draw.text((x_text, int(150 * scale)), f"{sub}", fill="#666666", font=font_sub)
-        draw.text((x_text, int(240 * scale)), f"Nozzle: {temp_n} °C", fill="black", font=font_small)
-        draw.text((x_text, int(280 * scale)), f"Bed: {temp_b} °C", fill="black", font=font_small)
+        max_text_w = max(20, width_px - x_text - margin)
+        draw.text((x_text, int(30 * scale)), _truncate_text(draw, f"{brand} {mat}", font_title, max_text_w), fill="black", font=font_title)
+        draw.text((x_text, int(100 * scale)), _truncate_text(draw, f"{color}", font_sub, max_text_w), fill="#333333", font=font_sub)
+        draw.text((x_text, int(150 * scale)), _truncate_text(draw, f"{sub}", font_sub, max_text_w), fill="#666666", font=font_sub)
+        draw.text((x_text, int(240 * scale)), _truncate_text(draw, f"Nozzle: {temp_n} °C", font_small, max_text_w), fill="black", font=font_small)
+        draw.text((x_text, int(280 * scale)), _truncate_text(draw, f"Bed: {temp_b} °C", font_small, max_text_w), fill="black", font=font_small)
         
         use_font = font_title if len(id_text) < 14 else font_sub
-        draw.text((x_text, int(330 * scale)), id_text, fill="black", font=use_font)
+        draw.text((x_text, int(330 * scale)), _truncate_text(draw, id_text, use_font, max_text_w), fill="black", font=use_font)
         draw.rectangle([x_text, int(385 * scale), width_px - margin, int(400 * scale)], fill=hex_col, outline="black")
     else:
         y_text = qr_size + 2 * margin
-        draw.text((margin, y_text + int(10 * scale)), f"{brand} {mat}", fill="black", font=font_title)
-        draw.text((margin, y_text + int(45 * scale)), f"{color}", fill="#333333", font=font_sub)
-        draw.text((margin, y_text + int(80 * scale)), f"{sub}", fill="#666666", font=font_sub)
-        draw.text((margin, y_text + int(120 * scale)), f"Nozzle: {temp_n} °C", fill="black", font=font_small)
-        draw.text((margin, y_text + int(150 * scale)), f"Bed: {temp_b} °C", fill="black", font=font_small)
+        max_text_w = max(20, width_px - 2 * margin)
+        draw.text((margin, y_text + int(10 * scale)), _truncate_text(draw, f"{brand} {mat}", font_title, max_text_w), fill="black", font=font_title)
+        draw.text((margin, y_text + int(45 * scale)), _truncate_text(draw, f"{color}", font_sub, max_text_w), fill="#333333", font=font_sub)
+        draw.text((margin, y_text + int(80 * scale)), _truncate_text(draw, f"{sub}", font_sub, max_text_w), fill="#666666", font=font_sub)
+        draw.text((margin, y_text + int(120 * scale)), _truncate_text(draw, f"Nozzle: {temp_n} °C", font_small, max_text_w), fill="black", font=font_small)
+        draw.text((margin, y_text + int(150 * scale)), _truncate_text(draw, f"Bed: {temp_b} °C", font_small, max_text_w), fill="black", font=font_small)
         
         use_font = font_title if len(id_text) < 14 else font_sub
-        draw.text((margin, y_text + int(185 * scale)), id_text, fill="black", font=use_font)
+        draw.text((margin, y_text + int(185 * scale)), _truncate_text(draw, id_text, use_font, max_text_w), fill="black", font=use_font)
         draw.rectangle([margin, height_px - int(15 * scale), width_px - margin, height_px - int(5 * scale)], fill=hex_col, outline="black")
         
     return img
 
 
 class LabelCreatorDialog(tk.Toplevel):
-    def __init__(self, parent, inventory, app_instance=None):
+    def __init__(self, parent, inventory, app_instance=None, preselected_ids=None):
         super().__init__(parent)
         self.app = app_instance
         self.inventory = [i for i in inventory if i.get('type') != 'VERBRAUCHT']
@@ -101,7 +127,7 @@ class LabelCreatorDialog(tk.Toplevel):
         if geom:
             self.geometry(geom)
         else:
-            self.geometry("850x550")
+            self.geometry("920x560")
             center_window(self, parent)
             
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -109,9 +135,9 @@ class LabelCreatorDialog(tk.Toplevel):
         frm_left = ttk.Frame(self, padding=10)
         frm_left.pack(side="left", fill="y")
         
-        ttk.Label(frm_left, text="Spule auswählen:", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
+        ttk.Label(frm_left, text="Spule(n) auswählen (Strg/Shift):", font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 8))
         
-        self.listbox = tk.Listbox(frm_left, width=40, font=("Segoe UI", 10))
+        self.listbox = tk.Listbox(frm_left, width=40, font=("Segoe UI", 10), selectmode=tk.EXTENDED, exportselection=False)
         self.listbox.pack(fill="both", expand=True)
         
         for i in self.inventory:
@@ -154,10 +180,20 @@ class LabelCreatorDialog(tk.Toplevel):
         
         ttk.Button(btn_frm, text="💾 PNG Speichern", command=self.save_label).pack(side="right", padx=(5, 0))
         ttk.Button(btn_frm, text="👁️ System-Vorschau", command=self.preview_label).pack(side="right", padx=(5, 0))
-        ttk.Button(btn_frm, text="📑 ALLE als PDF exportieren", command=self.trigger_pdf_export, style="Accent.TButton").pack(side="right")
+        ttk.Button(btn_frm, text="📑 ALLE als PDF", command=self.trigger_pdf_export).pack(side="right", padx=(5, 0))
+        self.btn_pdf_selected = ttk.Button(btn_frm, text="📑 Gewählte als PDF", command=self.trigger_selected_pdf_export, style="Accent.TButton")
+        self.btn_pdf_selected.pack(side="right")
         
         self.current_img = None
         self.current_item = None
+
+        if preselected_ids:
+            pre_set = {str(x) for x in preselected_ids}
+            for idx, item in enumerate(self.inventory):
+                if str(item.get("id")) in pre_set:
+                    self.listbox.selection_set(idx)
+            if self.listbox.curselection():
+                self.on_select(None)
         
     def on_size_change(self):
         try:
@@ -175,9 +211,15 @@ class LabelCreatorDialog(tk.Toplevel):
 
     def on_select(self, event):
         sel = self.listbox.curselection()
-        if not sel: return
+        if not sel:
+            self.btn_pdf_selected.config(text="📑 Gewählte als PDF")
+            return
+        self.btn_pdf_selected.config(text=f"📑 Gewählte als PDF ({len(sel)})")
         self.current_item = self.inventory[sel[0]]
         self.generate_label(self.current_item)
+
+    def get_selected_items(self):
+        return [self.inventory[idx] for idx in self.listbox.curselection() if 0 <= idx < len(self.inventory)]
         
     def generate_label(self, item):
         try:
@@ -231,6 +273,13 @@ class LabelCreatorDialog(tk.Toplevel):
             
     def trigger_pdf_export(self):
         PdfExportDialog(self, self.inventory, getattr(self.app, 'spools', []) if self.app else [])
+
+    def trigger_selected_pdf_export(self):
+        selected = self.get_selected_items()
+        if not selected:
+            messagebox.showinfo("Auswahl", "Bitte wähle zuerst mindestens eine Spule aus der Liste aus!", parent=self)
+            return
+        PdfExportDialog(self, selected, getattr(self.app, 'spools', []) if self.app else [])
 
     def on_close(self):
         try:

@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Tests & Artifacts
+.pytest_cache/
+MagicMock/
+htmlcov/
+.coverage
+
+# Build & Packaging
+build/
+dist/
+*.spec
+update.bat
+VibeSpool_new.exe
+
+# Logs & Backups
+vibespool.log*
+backups/
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+RELEASE_NOTES_v2.6.0.md

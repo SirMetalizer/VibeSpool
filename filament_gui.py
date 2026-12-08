@@ -13,13 +13,16 @@ import pystray
 import re            
 import csv
 from core.bambu_cloud import BambuCloudAPI
-from ctypes import windll
+try:
+    from ctypes import windll
+except ImportError:
+    windll = None
 from PIL import Image, ImageTk, ImageDraw
 from datetime import datetime, timedelta
 import qrcode 
 
 # --- MODULE IMPORT ---
-from core.utils import load_json, save_json, get_colors_from_text, create_color_icon, center_window
+from core.utils import load_json, save_json, get_colors_from_text, create_color_icon, center_window, CollapsibleFrame
 from core.logic import calculate_net_weight, check_for_updates, parse_shelves_string, serialize_shelves, get_latest_exe_asset
 from core.data_manager import DataManager
 from core.spool_presets import SPOOL_PRESETS
@@ -37,9 +40,28 @@ from core.shelf_visualizer import ShelfVisualizer
 from core.shopping_list import ShoppingListDialog
 from core.statistics import StatisticsDialog
 from core.flow_calculator import FlowCalculatorDialog
-from core.backup import BackupDialog
+from core.backup import BackupDialog, run_daily_auto_backup
 from core.printer_job import PrinterJobDialog
 from core.manual_print import ManualPrintDialog
+from core.logging_config import setup_logging
+from core.cloud_sync_ui import (
+    open_bambu_cloud_sync as _open_bambu_cloud_sync,
+    show_cloud_login_dialog as _show_cloud_login_dialog_ui,
+    resolve_cloud_job_source as _resolve_cloud_job_source_logic,
+    find_best_external_spool as _find_best_external_spool_logic,
+    show_smart_deduction_panel as _show_smart_deduction_panel_ui,
+    show_cloud_history_dialog as _show_cloud_history_dialog_ui,
+)
+from core.pdf_exporter import open_pdf_export_dialog, generate_inventory_pdf
+from core.updater import start_auto_update as _start_auto_update
+from core.ha_mqtt import broadcast_home_assistant_mqtt
+from core.drying import (
+    check_finished_drying_timers,
+    get_drying_status,
+    get_recommended_drying,
+    mark_spool_dried,
+    start_drying_timer,
+)
 
 # --- STYLE & CONFIG CONSTANTS ---
 from core.constants import (
@@ -47,10 +69,7 @@ from core.constants import (
     COMMON_COLORS, THEMES, COLOR_ACCENT, COLOR_DELETE, COLOR_SUCCESS, FONT_MAIN, FONT_BOLD
 )
 
-def fetch_last_print_usage(url, key): 
-    return None
-def fetch_recent_jobs(url, key): 
-    return []
+from core.printer_sync import fetch_last_print_usage, fetch_recent_jobs
 
 def create_tray_icon():
     # Zeichnet einen simplen blauen Kreis als Platzhalter-Icon für die Taskleiste
@@ -64,6 +83,7 @@ class FilamentApp:
     def __init__(self, root):
         self.root = root; 
         self.data_manager = DataManager(DEFAULT_SETTINGS)
+        setup_logging(self.data_manager.base_dir)
         # Explicitly hint types to help Pylance
         self.inventory: list[dict] = []
         self.settings: dict = {}
@@ -130,7 +150,12 @@ class FilamentApp:
         self.combo_filter_loc = ttk.Combobox(top_bar, textvariable=self.filter_loc_var, state="readonly", width=15); self.combo_filter_loc.pack(side="left", padx=5); self.combo_filter_loc.bind("<<ComboboxSelected>>", lambda e: self.refresh_table())
         self.filter_brand_var = tk.StringVar(value="Alle Hersteller")
         self.combo_filter_brand = ttk.Combobox(top_bar, textvariable=self.filter_brand_var, state="readonly", width=15); self.combo_filter_brand.pack(side="left", padx=5); self.combo_filter_brand.bind("<<ComboboxSelected>>", lambda e: self.refresh_table())
-        ttk.Button(top_bar, text="🔄 Reset", command=self.reset_filters).pack(side="left", padx=5); ttk.Label(top_bar, text=" Quick-ID:").pack(side="left", padx=(10,0)); self.entry_scan = ttk.Entry(top_bar, width=8); self.entry_scan.pack(side="left", padx=5); self.entry_scan.bind("<Return>", self.on_quick_scan)
+        ttk.Button(top_bar, text="🔄 Reset", command=self.reset_filters).pack(side="left", padx=5)
+        btn_undo_top = ttk.Button(top_bar, text="↩️", width=3, command=self.undo_last_action)
+        btn_undo_top.pack(side="left", padx=2)
+        btn_undo_top.bind("<Enter>", lambda e: self.show_tip(e, "Letzte Bestandsänderung rückgängig machen (Strg+Z)"))
+        btn_undo_top.bind("<Leave>", self.hide_tip)
+        ttk.Label(top_bar, text=" Quick-ID:").pack(side="left", padx=(10,0)); self.entry_scan = ttk.Entry(top_bar, width=8); self.entry_scan.pack(side="left", padx=5); self.entry_scan.bind("<Return>", self.on_quick_scan)
         ttk.Button(top_bar, text="📷", width=3, command=self.scan_qr_webcam).pack(side="left")
         ttk.Button(top_bar, text="📱 Handy", command=self.open_mobile_companion).pack(side="left", padx=5)
         self.btn_opts = ttk.Menubutton(top_bar, text="⚙ Optionen")
@@ -453,24 +478,6 @@ class FilamentApp:
         
         self.entry_gross = ttk.Entry(frm_gross, font=FONT_MAIN, textvariable=self.var_gross)
         self.entry_gross.pack(side="left", fill="x", expand=True)
-        # --- Slicer-Verbrauch Bereich ---
-        frm_slicer = ttk.Frame(tab_basis)
-        frm_slicer.pack(fill="x", pady=(10, 10))
-        
-        # Zeile 1: Label
-        ttk.Label(frm_slicer, text="Slicer-Verbrauch (g):").pack(anchor="w", pady=(0, 2))
-        
-        # Zeile 2: Eingabefeld (Volle Breite, passend zu den anderen)
-        self.entry_slicer = ttk.Entry(frm_slicer, font=FONT_MAIN)
-        self.entry_slicer.pack(fill="x", pady=2)
-        
-        # Zeile 3: Buttons (Nebeneinander, strecken sich gleichmäßig)
-        frm_slicer_btns = ttk.Frame(frm_slicer)
-        frm_slicer_btns.pack(fill="x", pady=(2, 0))
-        
-        ttk.Button(frm_slicer_btns, text="➕ Druck protokollieren", command=self.deduct_slicer).pack(side="left", expand=True, fill="x", padx=(0, 2))
-        ttk.Button(frm_slicer_btns, text="➕ Korrektur", command=self.add_slicer).pack(side="left", expand=True, fill="x", padx=(2, 0))
-        
         # NEU: Der Sync-Button wird NUR gebaut, wenn er in den Settings aktiv ist!
         if self.settings.get("use_moonraker", False):
             btn_sync = ttk.Button(frm_gross, text="🤖 Sync", width=8, command=self.subtract_printer_usage)
@@ -478,29 +485,8 @@ class FilamentApp:
             btn_sync.bind("<Enter>", lambda e: self.show_tip(e, "Letzten Druckverbrauch von Moonraker abrufen"))
             btn_sync.bind("<Leave>", self.hide_tip)
         
-        self.lbl_net_weight = ttk.Label(tab_basis, text="Netto (Rest): 0 g | Wert: -", font=("Segoe UI", 10, "bold"), foreground=COLOR_ACCENT); self.lbl_net_weight.pack(anchor="w", pady=(10,5))
-        ttk.Separator(tab_basis, orient="horizontal").pack(fill="x", pady=5)
-
-        # --- NEU: Flow Ratio & Pressure Adv in EINER Zeile ---
-        flow_pa_frame = ttk.Frame(tab_basis)
-        flow_pa_frame.pack(fill="x", pady=(5, 0))
-
-        # Linke Spalte: Flow Ratio
-        flow_frame = ttk.Frame(flow_pa_frame)
-        flow_frame.pack(side="left", fill="x", expand=True, padx=(0, 5))
-        ttk.Label(flow_frame, text="Flow Ratio:").pack(anchor="w")
-        self.entry_flow = ttk.Entry(flow_frame) 
-        self.entry_flow.pack(fill="x", pady=2)
-
-        # Rechte Spalte: Pressure Adv
-        pa_frame = ttk.Frame(flow_pa_frame)
-        pa_frame.pack(side="left", fill="x", expand=True)
-        ttk.Label(pa_frame, text="Pressure Adv:").pack(anchor="w")
-        self.entry_pa = ttk.Entry(pa_frame)
-        self.entry_pa.pack(fill="x", pady=2)
-
-        # --- Trennlinie & Lagerort ---
-        ttk.Separator(tab_basis, orient="horizontal").pack(fill="x", pady=5)
+        self.lbl_net_weight = ttk.Label(tab_basis, text="Netto (Rest): 0 g | Wert: -", font=("Segoe UI", 10, "bold"), foreground=COLOR_ACCENT); self.lbl_net_weight.pack(anchor="w", pady=(8, 4))
+        ttk.Separator(tab_basis, orient="horizontal").pack(fill="x", pady=4)
         
         ttk.Label(tab_basis, text="Lagerort:").pack(anchor="w")
         self.combo_type = ttk.Combobox(tab_basis, state="readonly", font=FONT_MAIN)
@@ -510,7 +496,54 @@ class FilamentApp:
         ttk.Label(tab_basis, text="Slot / Nr.:").pack(anchor="w", pady=(5,0))
         
         self.combo_loc_id = ttk.Combobox(tab_basis, font=FONT_MAIN); self.combo_loc_id.pack(fill="x", pady=2)
-        self.var_reorder = tk.BooleanVar(); ttk.Checkbutton(tab_basis, text="Auf Einkaufsliste setzen!", variable=self.var_reorder).pack(anchor="w", pady=10)
+        self.var_reorder = tk.BooleanVar(); ttk.Checkbutton(tab_basis, text="Auf Einkaufsliste setzen!", variable=self.var_reorder).pack(anchor="w", pady=(6, 4))
+
+        # --- NEU: Trocknungs- & Feuchtigkeits-Status ---
+        frm_dry = ttk.Frame(tab_basis)
+        frm_dry.pack(fill="x", pady=(2, 4))
+        self.lbl_drying_status = ttk.Label(frm_dry, text="🔥 Trocknung: —", font=("Segoe UI", 8), foreground="gray", wraplength=215)
+        self.lbl_drying_status.pack(side="left", fill="x", expand=True)
+        btn_dry_done = ttk.Button(frm_dry, text="☀️", width=3, command=self.quick_mark_dried)
+        btn_dry_done.pack(side="right", padx=(2, 0))
+        btn_dry_done.bind("<Enter>", lambda e: self.show_tip(e, "Spule als heute getrocknet markieren"))
+        btn_dry_done.bind("<Leave>", self.hide_tip)
+        btn_dry_timer = ttk.Button(frm_dry, text="⏱️", width=3, command=self.quick_start_drying_timer)
+        btn_dry_timer.pack(side="right", padx=(4, 0))
+        btn_dry_timer.bind("<Enter>", lambda e: self.show_tip(e, "Trockner-Timer für diese Spule starten"))
+        btn_dry_timer.bind("<Leave>", self.hide_tip)
+
+        # --- NEU: Aufklappbare Sektion für erweiterte Felder (Kalibrierung & Manuelle Buchung) ---
+        self.adv_basis_section = CollapsibleFrame(tab_basis, title="Kalibrierung & Manuelle Buchung (Flow, Slicer)")
+        self.adv_basis_section.pack(fill="x", pady=(4, 2))
+        adv_content = self.adv_basis_section.content
+        adv_content.configure(padding=(6, 6))
+
+        # Flow Ratio & Pressure Adv in EINER Zeile
+        flow_pa_frame = ttk.Frame(adv_content)
+        flow_pa_frame.pack(fill="x", pady=(0, 6))
+
+        flow_frame = ttk.Frame(flow_pa_frame)
+        flow_frame.pack(side="left", fill="x", expand=True, padx=(0, 5))
+        ttk.Label(flow_frame, text="Flow Ratio:").pack(anchor="w")
+        self.entry_flow = ttk.Entry(flow_frame) 
+        self.entry_flow.pack(fill="x", pady=2)
+
+        pa_frame = ttk.Frame(flow_pa_frame)
+        pa_frame.pack(side="left", fill="x", expand=True)
+        ttk.Label(pa_frame, text="Pressure Adv:").pack(anchor="w")
+        self.entry_pa = ttk.Entry(pa_frame)
+        self.entry_pa.pack(fill="x", pady=2)
+
+        # Slicer-Verbrauch Bereich
+        frm_slicer = ttk.Frame(adv_content)
+        frm_slicer.pack(fill="x", pady=(4, 2))
+        ttk.Label(frm_slicer, text="Slicer-Verbrauch (g):").pack(anchor="w", pady=(0, 2))
+        self.entry_slicer = ttk.Entry(frm_slicer, font=FONT_MAIN)
+        self.entry_slicer.pack(fill="x", pady=2)
+        frm_slicer_btns = ttk.Frame(frm_slicer)
+        frm_slicer_btns.pack(fill="x", pady=(2, 0))
+        ttk.Button(frm_slicer_btns, text="➕ Druck protokollieren", command=self.deduct_slicer).pack(side="left", expand=True, fill="x", padx=(0, 2))
+        ttk.Button(frm_slicer_btns, text="➕ Korrektur", command=self.add_slicer).pack(side="left", expand=True, fill="x", padx=(2, 0))
 
         ttk.Label(tab_erp, text="Lieferant / Shop:").grid(row=0, column=0, sticky="w", pady=5)
         self.entry_supplier = ttk.Entry(tab_erp); self.entry_supplier.grid(row=0, column=1, sticky="ew", pady=2)
@@ -630,7 +663,7 @@ class FilamentApp:
         self.status_bar_frame.pack(side="bottom", fill="x")
         self.lbl_status_bar = ttk.Label(self.status_bar_frame, text="", font=("Segoe UI", 9))
         self.lbl_status_bar.pack(side="left")
-        self.lbl_shortcut_hint = ttk.Label(self.status_bar_frame, text="⌨️ Strg+F: Suche | Strg+N: Neu | Strg+S: Speichern | Strg+Z: Rückgängig", font=("Segoe UI", 8), foreground="#888888")
+        self.lbl_shortcut_hint = ttk.Label(self.status_bar_frame, text="⌨️ Strg+F: Suche | Strg+N: Neu | Strg+S: Speichern | Strg+Z: Rückgängig | Entf: Löschen | F5: Refresh", font=("Segoe UI", 8), foreground="#888888")
         self.lbl_shortcut_hint.pack(side="right")
 
         cols_all = ("id", "brand", "material", "color", "subtype", "weight", "flow", "location", "shelf_name", "shelf_row", "shelf_slot", "status")
@@ -644,7 +677,7 @@ class FilamentApp:
             ("material", "Material", 60, "center"),
             ("color", "Farbe", 100, "w"),
             ("subtype", "Effekt / Typ", 100, "w"),
-            ("weight", "Rest(g)", 60, "center"),
+            ("weight", "Rest(g)", 85, "center"),
             ("flow", "Flow", 50, "center"),
             ("location", "Ort", 120, "w"),
             ("shelf_name", "Regal", 100, "w"),
@@ -663,6 +696,7 @@ class FilamentApp:
         self.setup_context_menus()
         # Bindet den Rechtsklick (Button-3 unter Windows, Button-2/Control-Klick unter macOS)
         self.tree.bind("<Button-3>", self.on_tree_right_click)
+        self.tree.bind("<Delete>", lambda e: self.delete_filament())
         
         # Globale Tastenkürzel (Shortcuts)
         self.root.bind("<Control-f>", self._shortcut_focus_search)
@@ -673,6 +707,7 @@ class FilamentApp:
         self.root.bind("<Control-S>", self._shortcut_save_spool)
         self.root.bind("<Control-z>", self.undo_last_action)
         self.root.bind("<Control-Z>", self.undo_last_action)
+        self.root.bind("<F5>", lambda e: self.refresh_table())
         
         def _on_mousewheel(e):
             self.tree.yview_scroll(int(-1*(e.delta/120)), "units")
@@ -684,6 +719,8 @@ class FilamentApp:
                 latest, url = res
                 self.root.after(0, lambda: self.show_update_prompt(latest, url))
         threading.Thread(target=run_update_check, daemon=True).start()
+        threading.Thread(target=run_daily_auto_backup, args=(self.data_manager,), daemon=True).start()
+        self.root.after(5000, self._poll_drying_timers)
 
         # --- NEU: Bambu Auto-Sync Monitore starten ---
         self.bambu_monitors = []
@@ -1292,181 +1329,7 @@ class FilamentApp:
         ttk.Button(btn_frm, text="Später", command=upd.destroy).pack(side="left", padx=5)
 
     def start_auto_update(self, latest_version):
-        import sys
-        import os
-        import subprocess
-        import urllib.request
-        import threading
-        
-        if not getattr(sys, 'frozen', False):
-            messagebox.showinfo(
-                "Info", 
-                "Automatisches Update ist nur in der kompilierten EXE-Version von VibeSpool verfügbar.\n\n"
-                "Wenn du die App aus dem Quellcode ausführst, nutze bitte 'git pull', um die neuesten Änderungen zu erhalten.",
-                parent=self.root
-            )
-            return
-            
-        # Get compiled EXE asset info
-        asset_name, asset_url = get_latest_exe_asset(GITHUB_REPO)
-        if not asset_url:
-            messagebox.showwarning(
-                "Auto-Update", 
-                "Auf GitHub wurde kein vorkompiliertes EXE-Release (.exe) gefunden.\n\n"
-                "Bitte lade das Update manuell herunter.",
-                parent=self.root
-            )
-            return
-            
-        # Open download progress dialog
-        dl_win = tk.Toplevel(self.root)
-        dl_win.title("VibeSpool Auto-Updater")
-        dl_win.geometry("400x150")
-        dl_win.configure(bg=self.root.cget('bg'))
-        dl_win.attributes('-topmost', True)
-        from core.utils import center_window
-        center_window(dl_win, self.root)
-        dl_win.grab_set()
-        
-        lbl_status = ttk.Label(dl_win, text="Verbinde mit GitHub...", font=("Segoe UI", 10))
-        lbl_status.pack(pady=(15, 5))
-        
-        progress = ttk.Progressbar(dl_win, orient="horizontal", length=300, mode="determinate")
-        progress.pack(pady=10)
-        
-        def update_progress(percent):
-            progress['value'] = percent
-            lbl_status.config(text=f"Lade Version {latest_version} herunter... ({percent}%)")
-            
-        def run_download():
-            try:
-                exe_dir = os.path.dirname(sys.executable)
-                temp_exe = os.path.join(exe_dir, "VibeSpool_new.exe")
-                
-                req = urllib.request.Request(asset_url, headers={'User-Agent': 'VibeSpool-App'})
-                with urllib.request.urlopen(req) as response:
-                    total_size = int(response.info().get('Content-Length', 0))
-                    bytes_read = 0
-                    with open(temp_exe, 'wb') as f:
-                        while True:
-                            chunk = response.read(16384)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            bytes_read += len(chunk)
-                            if total_size > 0:
-                                percent = int((bytes_read / total_size) * 100)
-                                self.root.after(0, lambda p=percent: update_progress(p))
-                
-                self.root.after(0, lambda: finalize_update(temp_exe))
-            except Exception as e:
-                self.root.after(0, lambda err=e: download_failed(err))
-                
-        def download_failed(err):
-            dl_win.destroy()
-            messagebox.showerror("Fehler", f"Fehler beim Herunterladen des Updates:\n{err}", parent=self.root)
-            
-        def finalize_update(temp_exe):
-            dl_win.destroy()
-            messagebox.showinfo(
-                "Update bereit", 
-                "Das Update wurde erfolgreich heruntergeladen.\n\n"
-                "VibeSpool wird nun beendet und die neue Version wird gestartet.",
-                parent=self.root
-            )
-            
-            try:
-                exe_dir = os.path.dirname(sys.executable)
-                running_exe_name = os.path.basename(sys.executable)
-                batch_path = os.path.join(exe_dir, "update.bat")
-                
-                # Check if asset is an installer
-                asset_lower = (asset_name or "").lower()
-                is_installer = "setup" in asset_lower or "installer" in asset_lower
-                
-                if is_installer:
-                    batch_content = f"""@echo off
-setlocal
-set "_MEIPASS2="
-set "_MEIPASS="
-set "PYI_CHILD_SUBPROCESS="
-set "TCL_LIBRARY="
-set "TK_LIBRARY="
-set "PYTHONPATH="
-set "PYTHONHOME="
-cd /d "{exe_dir}"
-timeout /t 2 /nobreak >nul
-:loop
-taskkill /f /im "{running_exe_name}" >nul 2>&1
-timeout /t 1 /nobreak >nul
-if exist "{running_exe_name}" (
-    del "{running_exe_name}" >nul 2>&1
-    if exist "{running_exe_name}" goto loop
-)
-start /wait "" /D "{exe_dir}" "VibeSpool_new.exe" /SILENT /DIR="{exe_dir}" /SP- /NOICONS
-del "VibeSpool_new.exe" >nul 2>&1
-start "" /D "{exe_dir}" "{running_exe_name}"
-del "%~f0"
-"""
-                else:
-                    batch_content = f"""@echo off
-setlocal
-set "_MEIPASS2="
-set "_MEIPASS="
-set "PYI_CHILD_SUBPROCESS="
-set "TCL_LIBRARY="
-set "TK_LIBRARY="
-set "PYTHONPATH="
-set "PYTHONHOME="
-cd /d "{exe_dir}"
-timeout /t 2 /nobreak >nul
-:loop
-taskkill /f /im "{running_exe_name}" >nul 2>&1
-timeout /t 1 /nobreak >nul
-if exist "{running_exe_name}" (
-    del "{running_exe_name}" >nul 2>&1
-    if exist "{running_exe_name}" goto loop
-)
-ren "VibeSpool_new.exe" "{running_exe_name}"
-start "" /D "{exe_dir}" "{running_exe_name}"
-del "%~f0"
-"""
-                with open(batch_path, "w", encoding="utf-8") as bf:
-                    bf.write(batch_content)
-                    
-                # Clean environment variables for PyInstaller (including _MEI temp dir in PATH!)
-                clean_env = os.environ.copy()
-                mei_dir = getattr(sys, "_MEIPASS", None)
-                for k in list(clean_env.keys()):
-                    k_upper = k.upper()
-                    if k_upper.startswith('_MEI') or k_upper.startswith('PYI') or k_upper in ('TCL_LIBRARY', 'TK_LIBRARY', 'PYTHONPATH', 'PYTHONHOME'):
-                        clean_env.pop(k, None)
-                if "PATH" in clean_env:
-                    path_parts = clean_env["PATH"].split(os.pathsep)
-                    filtered_parts = [
-                        p for p in path_parts
-                        if "_MEI" not in p and (not mei_dir or os.path.normcase(p) != os.path.normcase(mei_dir))
-                    ]
-                    clean_env["PATH"] = os.pathsep.join(filtered_parts)
-                
-                if sys.platform == "win32":
-                    try:
-                        import ctypes
-                        ctypes.windll.kernel32.SetDllDirectoryW(None)
-                    except Exception:
-                        pass
-                    
-                # Launch batch script detached
-                subprocess.Popen([batch_path], cwd=exe_dir, env=clean_env, shell=True, creationflags=subprocess.CREATE_NEW_CONSOLE)
-                
-                # Exit application
-                self.root.quit()
-                sys.exit(0)
-            except Exception as e:
-                messagebox.showerror("Fehler", f"Konnte Updater-Skript nicht starten:\n{e}", parent=self.root)
-                
-        # Start download thread
-        threading.Thread(target=run_download, daemon=True).start()
+        return _start_auto_update(self, latest_version)
 
     def on_closing(self):
         """Fragt den Nutzer, ob das Programm ins Tray minimiert oder beendet werden soll."""
@@ -2068,7 +1931,7 @@ del "%~f0"
         self.search_var.set("")
         self.refresh_table()
 
-    def refresh_table(self, *args):
+    def refresh_table(self, *args, skip_visualizer=False):
         self._search_debounce_id = None
         self.icon_cache = []
         for row in self.tree.get_children(): 
@@ -2106,6 +1969,12 @@ del "%~f0"
             self.icon_cache.append(icon)
             
             net = calculate_net_weight(i.get('weight_gross', '0'), i.get('spool_id', -1), self.spools, i.get('empty_weight'))
+            try:
+                cap_val = float(i.get('capacity', 1000) or 1000)
+                pct = max(0, int(round((net / cap_val) * 100))) if cap_val > 0 else 0
+                weight_disp = f"{net}g ({pct}%)"
+            except Exception:
+                weight_disp = f"{net}g"
             flow_val = i.get('flow', 'Auto' if 'bambu' in i['brand'].lower() else '-')
             
             # --- NEU: Optik-Filter für die Farbanzeige in der Liste ---
@@ -2125,7 +1994,7 @@ del "%~f0"
                 
             self.tree.insert("", "end", iid=str(i['id']), image=icon, values=(
                 i['id'], i['brand'], i.get('material', '-'), display_color, i.get('subtype', 'Standard'), 
-                f"{net}g", flow_val, loc_s, shelf_name, shelf_row, shelf_slot, stat
+                weight_disp, flow_val, loc_s, shelf_name, shelf_row, shelf_slot, stat
             ), tags=(["alert"] if i.get('reorder') else ["grayed"] if i['type'] == "VERBRAUCHT" else []))
             shown_count += 1
             
@@ -2164,10 +2033,11 @@ del "%~f0"
             dlg.build_ui()
             
         # --- NEU: Live-Update für ein offenes Regal-Fenster ---
-        vis = getattr(self, 'shelf_visualizer', None)
-        if vis is not None and vis.winfo_exists():
-            try: vis.redraw()
-            except: pass
+        if not skip_visualizer:
+            vis = getattr(self, 'shelf_visualizer', None)
+            if vis is not None and vis.winfo_exists():
+                try: vis.redraw()
+                except: pass
     
     def get_input_data(self):
         try:
@@ -2323,6 +2193,12 @@ del "%~f0"
                     self.log_consumption(diff)
         # -------------------------------
 
+        # Historie und Trocknungsdaten beim Bearbeiten erhalten!
+        existing_item = self.inventory[idx]
+        for preserve_key in ("history", "last_dried", "drying_until"):
+            if preserve_key in existing_item and preserve_key not in d:
+                d[preserve_key] = existing_item[preserve_key]
+
         self.inventory[idx] = d
         self.learn_dropdown_values(d)
         self.data_manager.save_inventory(self.inventory)
@@ -2331,11 +2207,23 @@ del "%~f0"
 
     def delete_filament(self):
         sel = self.tree.selection()
-        if not sel or not messagebox.askyesno("Löschen", "Wirklich löschen?"): return
-        self._push_undo_snapshot(f"Spule #{sel[0]} gelöscht")
-        # NEU: Text-Vergleich beim Löschen
-        self.inventory = [i for i in self.inventory if str(i['id']) != str(sel[0])]
-        self.data_manager.save_inventory(self.inventory); self.refresh_table(); self.clear_inputs()
+        if not sel:
+            return
+        if len(sel) == 1:
+            msg = f"Spule #{sel[0]} wirklich löschen?"
+            undo_lbl = f"Spule #{sel[0]} gelöscht"
+        else:
+            msg = f"Sollen alle {len(sel)} markierten Spulen wirklich gelöscht werden?"
+            undo_lbl = f"{len(sel)} Spulen gelöscht"
+        if not messagebox.askyesno("Löschen", msg, parent=self.root):
+            return
+        self._push_undo_snapshot(undo_lbl)
+        sel_set = {str(s) for s in sel}
+        self.inventory = [i for i in self.inventory if str(i['id']) not in sel_set]
+        self.data_manager.save_inventory(self.inventory)
+        self.broadcast_mqtt()
+        self.refresh_table()
+        self.clear_inputs()
 
     def on_select(self, event):
         sel = self.tree.selection()
@@ -2371,6 +2259,7 @@ del "%~f0"
         self.entry_supplier.insert(0, i.get('supplier', '')); self.entry_sku.insert(0, i.get('sku', '')); self.entry_link.insert(0, i.get('link', '')); self.entry_temp_n.insert(0, i.get('temp_n', '')); self.entry_temp_b.insert(0, i.get('temp_b', '')); self.entry_note.insert(0, i.get('note', '')); self.entry_barcode.insert(0, i.get('barcode', ''));
         self.var_is_refill.set(i.get('is_refill', False))
         self.last_selected_type = self.combo_type.get()
+        self._update_drying_status_label(i)
     
     def clear_inputs(self, deselect=True):
         self.last_selected_spool_id = -1
@@ -2391,8 +2280,46 @@ del "%~f0"
         self.var_reorder.set(False)
         self.var_is_refill.set(False)
         self.update_color_preview()
+        self._update_drying_status_label(None)
         if deselect: 
             self.tree.selection_remove(self.tree.selection())
+
+    def _update_drying_status_label(self, item):
+        if not hasattr(self, "lbl_drying_status"):
+            return
+        if not item:
+            self.lbl_drying_status.config(text="🔥 Trocknung: —", foreground="gray")
+            return
+        info = get_drying_status(item, custom_profiles=self.settings.get("drying_profiles"))
+        state = info["state"]
+        if state == "drying":
+            self.lbl_drying_status.config(text=info["label"], foreground="#ff9f0a")
+        elif state == "fresh":
+            self.lbl_drying_status.config(text=info["label"], foreground="#34c759")
+        elif state == "due":
+            self.lbl_drying_status.config(text=info["label"], foreground="#ff6b6b")
+        else:
+            self.lbl_drying_status.config(text="🔥 Trocknung: —", foreground="gray")
+
+    def _poll_drying_timers(self):
+        try:
+            finished = check_finished_drying_timers(self.inventory)
+            if finished:
+                self.data_manager.save_inventory(self.inventory)
+                self.refresh_table()
+                sel = self.tree.selection()
+                if sel:
+                    cur = next((x for x in self.inventory if str(x.get("id")) == str(sel[0])), None)
+                    self._update_drying_status_label(cur)
+                names = ", ".join(f"#{s['id']} {s.get('brand', '')} {s.get('material', '')}" for s in finished)
+                self.show_custom_toast("☀️ Trocknung abgeschlossen!", f"Fertig getrocknet: {names}")
+        except Exception:
+            pass
+        try:
+            if self.root.winfo_exists():
+                self.root.after(60000, self._poll_drying_timers)
+        except Exception:
+            pass
 
     def clone_filament(self):
         sel = self.tree.selection()
@@ -2566,6 +2493,7 @@ del "%~f0"
         
         def do_swap():
             t_am, t_sl = ams_map[combo.get()]
+            self._push_undo_snapshot(f"Quick-Swap #{s_a.get('id')} -> {t_am}")
             o_t, o_l = s_a.get('type', 'LAGER'), s_a.get('loc_id', '-')
             
             s_b = None
@@ -2684,15 +2612,16 @@ del "%~f0"
 
     def open_mobile_companion(self):
         local_ip = get_local_ip()
-        url = f"http://{local_ip}:8289"
+        token = getattr(self, "mobile_auth_token", "")
+        url = f"http://{local_ip}:8289/?token={token}" if token else f"http://{local_ip}:8289"
         
         win = tk.Toplevel(self.root)
-        win.title("📱 Handy Scanner verbinden")
-        win.geometry("450x550")
+        win.title("📱 Handy Companion verbinden")
+        win.geometry("460x590")
         win.configure(bg=self.root.cget('bg'))
         center_window(win, self.root)
         
-        ttk.Label(win, text="Scanne diesen Code mit deinem Handy:", font=("Segoe UI", 12, "bold")).pack(pady=20)
+        ttk.Label(win, text="Scanne diesen Code mit deinem Handy:", font=("Segoe UI", 12, "bold")).pack(pady=(18, 10))
         
         from PIL import Image, ImageTk
         import qrcode
@@ -2709,15 +2638,18 @@ del "%~f0"
         photo = ImageTk.PhotoImage(img)
         lbl_img = tk.Label(win, image=photo, borderwidth=2, relief="solid")
         lbl_img.image = photo # type: ignore
-        lbl_img.pack(pady=10)
+        lbl_img.pack(pady=8)
         
-        ttk.Label(win, text="Oder gib diese URL in deinen Handy-Browser ein:", font=("Segoe UI", 10)).pack(pady=(20, 5))
-        ent = ttk.Entry(win, font=("Segoe UI", 12, "bold"), justify="center")
+        ttk.Label(win, text="Oder gib diese URL in deinen Handy-Browser ein:", font=("Segoe UI", 10)).pack(pady=(14, 4))
+        ent = ttk.Entry(win, font=("Segoe UI", 10, "bold"), justify="center")
         ent.insert(0, url)
         ent.config(state="readonly")
-        ent.pack(fill="x", padx=40, pady=5)
+        ent.pack(fill="x", padx=30, pady=4)
+
+        if token:
+            ttk.Label(win, text=f"🔒 Session-Token: {token}", font=("Segoe UI", 10, "bold"), foreground="#34C759").pack(pady=(6, 2))
         
-        ttk.Label(win, text="⚠️ Hinweis: PC und Handy müssen im selben WLAN sein!", foreground="#0078d7").pack(pady=10)
+        ttk.Label(win, text="⚠️ Hinweis: PC und Handy müssen im selben WLAN sein!", foreground="#0078d7").pack(pady=8)
 
     def process_mobile_scan(self, code):
         # Das Handy schickt uns den Text, VibeSpool fügt ihn oben ein und drückt quasi "Enter"
@@ -2733,48 +2665,98 @@ del "%~f0"
         # 2. Wechselt elegant auf den "Kaufmännisch" Tab, damit du sofort siehst, dass es geklappt hat!
         try:
             self.notebook.select(1)
-        except: pass
+        except Exception:
+            pass
 
     def process_mobile_action(self, spool_id, action, val):
-        item = next((i for i in self.inventory if i.get('id') == spool_id), None)
-        if not item: return
+        spool_id_str = str(spool_id)
+        item = next((i for i in self.inventory if str(i.get('id')) == spool_id_str), None)
+        if not item:
+            return
 
         changes_made = False
+        toast_title = None
+        toast_msg = None
 
         if action == "usage":
             try:
-                used = float(val.replace(',', '.'))
+                used = float(str(val).replace(',', '.'))
                 curr = float(str(item.get('weight_gross', '0')).replace(',', '.'))
-                if used > 0 and curr > 0:
-                    item['weight_gross'] = max(0, curr - used)
+                if used > 0:
+                    self._push_undo_snapshot(f"Mobile Verbrauch #{spool_id_str}")
+                    new_gross = round(max(0.0, curr - used), 1)
+                    item['weight_gross'] = new_gross
+                    item.setdefault("history", []).append({
+                        "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        "action": "Mobile: Verbrauch",
+                        "change": f"-{used:.1f}g",
+                        "cost": "-",
+                        "sell_price": "-",
+                    })
+                    self.log_consumption(used)
                     changes_made = True
-            except: pass
+                    toast_title = "📱 Mobile Verbrauch"
+                    toast_msg = f"#{spool_id_str} {item.get('brand', '')}: -{used:.1f}g (Neu: {new_gross:.1f}g)"
+            except (ValueError, TypeError):
+                pass
+
+        elif action == "weigh":
+            try:
+                weighed = float(str(val).replace(',', '.'))
+                curr = float(str(item.get('weight_gross', '0')).replace(',', '.'))
+                if weighed >= 0:
+                    self._push_undo_snapshot(f"Mobile Wiegen #{spool_id_str}")
+                    new_gross = round(weighed, 1)
+                    delta = round(new_gross - curr, 1)
+                    item['weight_gross'] = new_gross
+                    if delta != 0:
+                        sign = "+" if delta > 0 else ""
+                        item.setdefault("history", []).append({
+                            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                            "action": "Mobile: Schnell-Wiegen",
+                            "change": f"{sign}{delta:.1f}g",
+                            "cost": "-",
+                            "sell_price": "-",
+                        })
+                        if delta < 0:
+                            self.log_consumption(abs(delta))
+                    changes_made = True
+                    toast_title = "⚖️ Mobile Gewogen"
+                    toast_msg = f"#{spool_id_str} {item.get('brand', '')}: Brutto {new_gross:.1f}g"
+            except (ValueError, TypeError):
+                pass
 
         elif action == "move":
             # Das Handy schickt das Format "TYP|SLOT" (z.B. "REGAL|Fach 1 - Slot 2")
-            if "|" in val:
-                target_type, target_loc = val.split("|", 1)
-                
-                # Wir schieben die Spule knallhart um
+            if "|" in str(val):
+                target_type, target_loc = str(val).split("|", 1)
+                self._push_undo_snapshot(f"Mobile Umbuchung #{spool_id_str}")
                 item['type'] = target_type
                 item['loc_id'] = target_loc
                 changes_made = True
+                toast_title = "📱 Mobile Umgebucht"
+                toast_msg = f"#{spool_id_str} {item.get('brand', '')} → {target_type} {target_loc}".strip()
 
         if changes_made:
-            # Änderungen speichern und Tabelle aktualisieren
             self.data_manager.save_inventory(self.inventory)
             self.refresh_table()
+            self.broadcast_mqtt()
 
             # Wenn die Spule auf dem PC gerade markiert/geöffnet ist, updaten wir das Formular live!
             sel = self.tree.selection()
-            if sel and int(sel[0]) == spool_id:
+            if sel and str(sel[0]) == spool_id_str:
                 self.on_select(None)
+
+            if toast_title and hasattr(self, "show_custom_toast"):
+                self.show_custom_toast(toast_title, toast_msg or "")
     
     def process_mobile_swap(self, spool_id_str, target_type, target_loc, col_item):
         """Führt einen Quick-Swap vom Handy aus durch."""
-        s_a = next((i for i in self.inventory if str(i['id']) == spool_id_str), None)
-        if not s_a: return
+        s_a = next((i for i in self.inventory if str(i['id']) == str(spool_id_str)), None)
+        if not s_a:
+            return
 
+        self._push_undo_snapshot(f"Mobile Swap #{spool_id_str}")
         o_t, o_l = s_a.get('type', 'LAGER'), s_a.get('loc_id', '-')
 
         # Tausche die Spulen
@@ -2785,9 +2767,10 @@ del "%~f0"
 
         self.data_manager.save_inventory(self.inventory)
         self.refresh_table()
+        self.broadcast_mqtt()
 
         # Zeige PC-Benachrichtigung an!
-        self.show_custom_toast("🔄 Mobile Quick-Swap", f"{s_a.get('brand','')} ist im {target_type} Slot {target_loc}.\nDie alte Spule liegt jetzt in {o_t} {o_l}.")
+        self.show_custom_toast("🔄 Mobile Quick-Swap", f"{s_a.get('brand','')} ist im {target_type} {target_loc}.\nDie alte Spule liegt jetzt in {o_t} {o_l}.")
 
     def refresh_all_data(self): 
         self.inventory, self.settings, self.spools = self.data_manager.load_all(DEFAULT_SETTINGS) # type: ignore
@@ -3009,71 +2992,6 @@ del "%~f0"
 
             except Exception as e:
                 print(f"Fehler beim Abziehen: {e}")
-
-    def _show_multicolor_dialog(self, tray_ids, total_weight_g):
-        """Öffnet einen Dialog, wenn mehrere AMS-Slots benutzt wurden."""
-        win = tk.Toplevel(self.root)
-        win.title("🎨 Multi-Color Druck beendet")
-        win.geometry("500x400")
-        win.configure(bg=self.root.cget('bg'))
-        win.attributes('-topmost', True)
-        from core.utils import center_window
-        center_window(win, self.root)
-        
-        ttk.Label(win, text="Multi-Color Druck abgeschlossen!", font=("Segoe UI", 14, "bold"), foreground="#0078d7").pack(pady=(15, 5))
-        ttk.Label(win, text=f"Gesamtverbrauch (laut Slicer): {total_weight_g:.1f} g\nWelche Spule hat wie viel verbraucht?", justify="center").pack(pady=5)
-        
-        frm = ttk.Frame(win, padding=15)
-        frm.pack(fill="both", expand=True)
-        
-        entries = []
-        
-        # Für jeden benutzten Slot ein Feld generieren
-        for t_id in tray_ids:
-            ams_id = (t_id // 4) + 1
-            slot = (t_id % 4) + 1
-            ams_name = f"AMS {ams_id}"
-            
-            # Schauen wir, welche Spule in VibeSpool auf diesem Platz liegt
-            item = next((i for i in self.inventory if i.get('type') == ams_name and str(i.get('loc_id')) == str(slot)), None)
-            
-            row = ttk.Frame(frm)
-            row.pack(fill="x", pady=5)
-            
-            if item:
-                lbl_text = f"{ams_name} Slot {slot}: {item.get('brand')} {item.get('color')}"
-            else:
-                lbl_text = f"{ams_name} Slot {slot}: Unbekannte Spule"
-                
-            ttk.Label(row, text=lbl_text, width=30).pack(side="left")
-            
-            # Eingabefeld für die Grammzahl
-            ent = ttk.Entry(row, width=10, justify="right")
-            ent.pack(side="right")
-            ttk.Label(row, text=" g").pack(side="right")
-            
-            entries.append({"ams_name": ams_name, "slot": str(slot), "entry": ent, "item": item})
-            
-        def apply_split():
-            total_entered = 0
-            for e in entries:
-                val = e["entry"].get().strip().replace(',', '.')
-                if val:
-                    try:
-                        weight = float(val)
-                        if weight > 0:
-                            total_entered += weight
-                            self._apply_automatic_deduction(e["ams_name"], e["slot"], weight, silent=True)
-                    except: pass
-                    
-            if total_entered > 0:
-                messagebox.showinfo("Erfolg", f"Es wurden insgesamt {total_entered:.1f}g auf die Spulen aufgeteilt und abgezogen!", parent=self.root)
-            win.destroy()
-            
-        ttk.Separator(win, orient="horizontal").pack(fill="x", pady=10)
-        btn_frm_mc = ttk.Frame(win, padding=10)
-        btn_frm_mc.pack(fill="x", side="bottom")
-        ttk.Button(win, text="💾 Gewichte abziehen & Speichern", command=apply_split, style="Accent.TButton").pack(pady=10)
 
     def run_ams_sync(self):
         bambu_printers = [p for p in self.settings.get("printers", []) if p.get("type") == "bambu"]
@@ -3480,405 +3398,10 @@ del "%~f0"
         return filtered_items
 
     def export_pdf(self):
-        items = self.get_filtered_items_for_export()
-        if not items:
-            messagebox.showwarning("PDF Export", "Keine Filamente zum Exportieren vorhanden (Filter aktiv?)", parent=self.root)
-            return
-
-        dialog = tk.Toplevel(self.root)
-        dialog.title("📄 PDF Bestandsexport - Einstellungen")
-        dialog.geometry("760x620")
-        dialog.configure(bg=self.root.cget('bg'))
-        dialog.transient(self.root)
-        dialog.grab_set()
-        
-        from core.utils import center_window
-        center_window(dialog, self.root)
-        
-        # Top Frame: Orientation
-        top_frame = ttk.LabelFrame(dialog, text="📐 Seitenausrichtung", padding=10)
-        top_frame.pack(fill="x", padx=15, pady=(10, 5))
-        
-        saved_orientation = self.settings.get("pdf_export_orientation", "landscape")
-        orientation_var = tk.StringVar(value=saved_orientation)
-        
-        ttk.Radiobutton(top_frame, text="🖼️ Querformat (DIN A4 - Breit)", variable=orientation_var, value="landscape").pack(side="left", padx=20)
-        ttk.Radiobutton(top_frame, text="📱 Hochformat (DIN A4 - Schmal)", variable=orientation_var, value="portrait").pack(side="left", padx=20)
-
-        # Main 2-column layout frame
-        main_frame = ttk.Frame(dialog, padding=5)
-        main_frame.pack(fill="both", expand=True, padx=15, pady=5)
-        main_frame.columnconfigure(0, weight=1)
-        main_frame.columnconfigure(1, weight=2)
-        main_frame.rowconfigure(0, weight=1)
-
-        # Left column: Column Selection
-        lf_cols = ttk.LabelFrame(main_frame, text="📋 Spalten auswählen", padding=10)
-        lf_cols.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-
-        col_hdr_btn_frame = ttk.Frame(lf_cols)
-        col_hdr_btn_frame.pack(fill="x", pady=(0, 5))
-
-        available_cols = [
-            ("id", "ID (Spulen-ID)"),
-            ("brand", "Hersteller / Marke"),
-            ("material", "Material (Typ/Subtyp)"),
-            ("color", "Farbe (inkl. Symbol)"),
-            ("spool_type", "Spulentyp (Leergew.)"),
-            ("location", "Lagerort (Regal/Ort)"),
-            ("net_weight", "Netto-Restgew. (g/%)"),
-            ("gross_weight", "Brutto-Gesamtgew."),
-            ("capacity", "Original-Kapazität"),
-            ("status", "Status (Aktiv/kaufen)")
-        ]
-        
-        saved_export_cols = self.settings.get("pdf_export_columns", ["id", "brand", "material", "color", "location", "net_weight"])
-        col_vars = {}
-
-        def select_all_cols():
-            for var in col_vars.values():
-                var.set(True)
-
-        def deselect_all_cols():
-            for var in col_vars.values():
-                var.set(False)
-
-        ttk.Button(col_hdr_btn_frame, text="☑️ Alle", command=select_all_cols, width=8).pack(side="left", padx=(0, 2))
-        ttk.Button(col_hdr_btn_frame, text="☐ Keine", command=deselect_all_cols, width=8).pack(side="left", padx=2)
-
-        frm_checks = ttk.Frame(lf_cols)
-        frm_checks.pack(fill="both", expand=True, pady=5)
-        
-        for cid, label in available_cols:
-            var = tk.BooleanVar(value=(cid in saved_export_cols))
-            col_vars[cid] = var
-            ttk.Checkbutton(frm_checks, text=label, variable=var).pack(anchor="w", pady=3)
-
-        # Right column: Spool Selection (Items)
-        lf_spools = ttk.LabelFrame(main_frame, text="🧵 Spulen / Filamente wählen", padding=10)
-        lf_spools.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
-
-        spool_hdr_frame = ttk.Frame(lf_spools)
-        spool_hdr_frame.pack(fill="x", pady=(0, 5))
-
-        spool_vars = {}
-
-        lbl_spool_count = ttk.Label(spool_hdr_frame, text="", font=("Segoe UI", 9, "bold"))
-        lbl_spool_count.pack(side="right", padx=5)
-
-        def update_spool_count():
-            selected_cnt = sum(1 for v in spool_vars.values() if v.get())
-            lbl_spool_count.config(text=f"({selected_cnt}/{len(items)} gewählt)")
-
-        def select_all_spools():
-            for var in spool_vars.values():
-                var.set(True)
-            update_spool_count()
-
-        def deselect_all_spools():
-            for var in spool_vars.values():
-                var.set(False)
-            update_spool_count()
-
-        ttk.Button(spool_hdr_frame, text="☑️ Alle Spulen", command=select_all_spools).pack(side="left", padx=(0, 2))
-        ttk.Button(spool_hdr_frame, text="☐ Keine Spulen", command=deselect_all_spools).pack(side="left", padx=2)
-
-        # Canvas with Scrollbar for spool checklist
-        spool_canvas_frame = ttk.Frame(lf_spools)
-        spool_canvas_frame.pack(fill="both", expand=True)
-
-        spool_canvas = tk.Canvas(spool_canvas_frame, bg=self.root.cget('bg'), highlightthickness=0)
-        spool_scrollbar = ttk.Scrollbar(spool_canvas_frame, orient="vertical", command=spool_canvas.yview)
-        spool_inner_frame = ttk.Frame(spool_canvas)
-
-        spool_inner_frame.bind("<Configure>", lambda e: spool_canvas.configure(scrollregion=spool_canvas.bbox("all")))
-        spool_window = spool_canvas.create_window((0, 0), window=spool_inner_frame, anchor="nw")
-        spool_canvas.bind("<Configure>", lambda e: spool_canvas.itemconfig(spool_window, width=e.width))
-        spool_canvas.configure(yscrollcommand=spool_scrollbar.set)
-
-        spool_canvas.pack(side="left", fill="both", expand=True)
-        spool_scrollbar.pack(side="right", fill="y")
-
-        def _on_spool_mousewheel(e):
-            spool_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
-
-        spool_canvas.bind_all("<MouseWheel>", _on_spool_mousewheel)
-        dialog.bind("<Destroy>", lambda e: spool_canvas.unbind_all("<MouseWheel>"))
-
-        for item in items:
-            sid = item['id']
-            brand = item.get('brand', '-')
-            mat = item.get('material', '-')
-            color = item.get('color', '-')
-            loc = f"{item.get('type', '')} {item.get('loc_id', '')}".strip()
-            label_text = f"#{sid} | {brand} - {mat} ({color}) [{loc}]"
-
-            var = tk.BooleanVar(value=True)
-            spool_vars[sid] = var
-            cb = ttk.Checkbutton(spool_inner_frame, text=label_text, variable=var, command=update_spool_count)
-            cb.pack(anchor="w", pady=2, padx=2)
-
-        update_spool_count()
-
-        def on_confirm():
-            selected_c = [cid for cid, var in col_vars.items() if var.get()]
-            if not selected_c:
-                messagebox.showwarning("Warnung", "Bitte wähle mindestens eine Spalte aus!", parent=dialog)
-                return
-            
-            selected_items = [item for item in items if spool_vars.get(item['id']) and spool_vars[item['id']].get()]
-            if not selected_items:
-                messagebox.showwarning("Warnung", "Bitte wähle mindestens eine Spule aus!", parent=dialog)
-                return
-
-            orient = orientation_var.get()
-            self.settings["pdf_export_columns"] = selected_c
-            self.settings["pdf_export_orientation"] = orient
-            self.data_manager.save_settings(self.settings)
-
-            dialog.destroy()
-            self.generate_pdf_file(selected_items, selected_c, orientation=orient)
-
-        btn_frm = ttk.Frame(dialog, padding=10)
-        btn_frm.pack(fill="x", side="bottom")
-        ttk.Button(btn_frm, text="Abbrechen", command=dialog.destroy).pack(side="right", padx=5)
-        ttk.Button(btn_frm, text="📄 PDF Generieren ➡️", command=on_confirm, style="Accent.TButton").pack(side="right", padx=5)
+        return open_pdf_export_dialog(self)
 
     def generate_pdf_file(self, items, selected_cols, orientation="landscape"):
-        fp = filedialog.asksaveasfilename(
-            defaultextension=".pdf",
-            filetypes=[("PDF-Dokument", "*.pdf")],
-            initialfile="VibeSpool_Bestand.pdf",
-            title="Filament-Bestand als PDF speichern"
-        )
-        if not fp:
-            return
-
-        try:
-            from PIL import Image, ImageDraw, ImageFont
-            
-            try:
-                font_title = ImageFont.truetype("arialbd.ttf", 60)
-                font_subtitle = ImageFont.truetype("arial.ttf", 36)
-                font_header = ImageFont.truetype("arialbd.ttf", 40)
-                font_body = ImageFont.truetype("arial.ttf", 34)
-                font_body_bold = ImageFont.truetype("arialbd.ttf", 34)
-                font_footer = ImageFont.truetype("arial.ttf", 28)
-            except:
-                font_title = font_subtitle = font_header = font_body = font_body_bold = font_footer = ImageFont.load_default()
-
-            pages = []
-            
-            # Page dimensions
-            if orientation == "portrait":
-                pw, ph = 2480, 3508
-            else: # landscape
-                pw, ph = 3508, 2480
-
-            margin_left = 100
-            right_x = pw - 100
-            content_width = right_x - margin_left
-            max_page_y = ph - 208
-            footer_x = pw // 2
-            footer_y = ph - 108
-            
-            # Definitionen für Spalten-Breitengewichtung, Titel und Ausrichtung
-            col_weights = {
-                "id": 0.6,
-                "brand": 1.8,
-                "material": 1.5,
-                "color": 2.2,
-                "spool_type": 1.8,
-                "location": 1.8,
-                "net_weight": 1.2,
-                "gross_weight": 1.2,
-                "capacity": 1.0,
-                "status": 1.0
-            }
-            col_titles = {
-                "id": "ID",
-                "brand": "Hersteller",
-                "material": "Material",
-                "color": "Farbe",
-                "spool_type": "Spulentyp",
-                "location": "Lagerort",
-                "net_weight": "Netto-Rest",
-                "gross_weight": "Brutto-Gew.",
-                "capacity": "Kapazität",
-                "status": "Status"
-            }
-            col_align = {
-                "id": "center",
-                "brand": "left",
-                "material": "left",
-                "color": "left",
-                "spool_type": "left",
-                "location": "left",
-                "net_weight": "right",
-                "gross_weight": "right",
-                "capacity": "right",
-                "status": "center"
-            }
-            
-            total_weight = sum(col_weights[cid] for cid in selected_cols)
-            
-            running_x = margin_left
-            col_x_map = {}
-            for cid in selected_cols:
-                w = (col_weights[cid] / total_weight) * content_width
-                col_x_map[cid] = (running_x, w)
-                running_x += w
-
-            def draw_color_swatch(draw_obj, x, y, colors):
-                swatch_w, swatch_h = 60, 40
-                rect = [x, y, x + swatch_w, y + swatch_h]
-                if not colors:
-                    draw_obj.rectangle(rect, fill="white", outline="gray", width=2)
-                    return
-                
-                num_cols = len(colors)
-                col_w = swatch_w / num_cols
-                for idx, col in enumerate(colors):
-                    cx1 = x + idx * col_w
-                    cx2 = x + (idx + 1) * col_w
-                    draw_obj.rectangle([cx1, y, cx2, y + swatch_h], fill=col)
-                draw_obj.rectangle(rect, fill=None, outline="black", width=2)
-
-            def start_new_page(is_first):
-                pg = Image.new('RGB', (pw, ph), 'white')
-                d = ImageDraw.Draw(pg)
-                
-                if is_first:
-                    d.text((margin_left, 100), "VibeSpool Filament-Bestand", fill="#111111", font=font_title)
-                    
-                    total_spools = len(items)
-                    total_net_weight_kg = sum(calculate_net_weight(i.get('weight_gross', '0'), i.get('spool_id', -1), self.spools, i.get('empty_weight')) for i in items) / 1000.0
-                    stats_text = f"Spulen: {total_spools}   |   Bestand: {total_net_weight_kg:.2f} kg"
-                    d.text((right_x, 120), stats_text, fill="#555555", font=font_subtitle, anchor="rt")
-                    
-                    d.rectangle([margin_left, 190, right_x, 196], fill="#0078d7")
-                    
-                    filter_text = f"Erstellt am: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-                    active_filters = []
-                    if self.filter_mat_var.get() != "Alle Materialien": active_filters.append(self.filter_mat_var.get())
-                    if self.filter_color_var.get() != "Alle Farben": active_filters.append(self.filter_color_var.get())
-                    if self.filter_loc_var.get() != "Alle Orte": active_filters.append(self.filter_loc_var.get())
-                    if self.filter_brand_var.get() != "Alle Hersteller": active_filters.append(self.filter_brand_var.get())
-                    if self.search_var.get().strip(): active_filters.append(f"Suche: '{self.search_var.get().strip()}'")
-                    
-                    if active_filters:
-                        filter_text += f"   |   Filter: {', '.join(active_filters)}"
-                    d.text((margin_left, 220), filter_text, fill="#777777", font=font_subtitle)
-                    
-                    header_y = 300
-                else:
-                    d.text((margin_left, 80), "VibeSpool Filament-Bestand", fill="#333333", font=font_subtitle)
-                    d.text((right_x, 80), f"Erstellt am: {datetime.now().strftime('%d.%m.%Y')}", fill="#777777", font=font_subtitle, anchor="rt")
-                    d.line([margin_left, 140, right_x, 140], fill="#e0e0e0", width=2)
-                    header_y = 160
-                    
-                d.rectangle([margin_left, header_y, right_x, header_y + 80], fill="#0078d7")
-                
-                th_y = header_y + 20
-                for col_id in selected_cols:
-                    x, w = col_x_map[col_id]
-                    title = col_titles[col_id]
-                    align = col_align[col_id]
-                    if align == "center":
-                        d.text((x + w/2, th_y), title, fill="white", font=font_header, anchor="mt")
-                    elif align == "right":
-                        d.text((x + w - 20, th_y), title, fill="white", font=font_header, anchor="rt")
-                    else: # left
-                        d.text((x + 20, th_y), title, fill="white", font=font_header, anchor="lt")
-                
-                return pg, d, header_y + 80
-
-            pg, d, page_y = start_new_page(is_first=True)
-            
-            for idx, item in enumerate(items):
-                if page_y + 80 > max_page_y:
-                    pages.append(pg)
-                    pg, d, page_y = start_new_page(is_first=False)
-                
-                if idx % 2 == 1:
-                    d.rectangle([margin_left, page_y, right_x, page_y + 80], fill="#f8fafc")
-                    
-                d.line([margin_left, page_y + 80, right_x, page_y + 80], fill="#e2e8f0", width=1)
-                
-                for col_id in selected_cols:
-                    x, w = col_x_map[col_id]
-                    align = col_align[col_id]
-                    val = ""
-                    
-                    if col_id == "id":
-                        val = str(item['id'])
-                    elif col_id == "brand":
-                        val = item.get('brand', '-')
-                    elif col_id == "material":
-                        mat = item.get('material', '-')
-                        subtype = item.get('subtype', 'Standard')
-                        val = f"{mat} ({subtype})" if subtype and subtype != "Standard" else mat
-                    elif col_id == "color":
-                        display_color = re.sub(r'\s*\(\s*#[0-9a-fA-F]{6}\s*\)', '', item.get('color', '')).strip()
-                        cols = get_colors_from_text(item.get('color', ''), self.settings.get('colors') if hasattr(self, 'settings') else None)
-                        draw_color_swatch(d, x + 20, page_y + 20, cols)
-                        val = display_color
-                        x += 80
-                        w -= 80
-                    elif col_id == "spool_type":
-                        sp_id = item.get('spool_id', -1)
-                        empty_weight = item.get('empty_weight')
-                        sp_preset = next((s for s in self.spools if s['id'] == sp_id), None)
-                        if sp_preset:
-                            val = f"{sp_preset.get('name', 'Standard')} ({sp_preset.get('weight', 0)}g)"
-                        elif empty_weight is not None:
-                            val = f"Custom ({empty_weight}g)"
-                        else:
-                            val = "-"
-                    elif col_id == "location":
-                        val = f"{item['type']} {item.get('loc_id', '')}".strip()
-                    elif col_id == "net_weight":
-                        net = calculate_net_weight(item.get('weight_gross', '0'), item.get('spool_id', -1), self.spools, item.get('empty_weight'))
-                        capacity = float(item.get('capacity', 1000))
-                        pct = int(round((net / capacity) * 100)) if capacity > 0 else 0
-                        val = f"{net}g ({pct}%)"
-                    elif col_id == "gross_weight":
-                        try: val = f"{float(item.get('weight_gross', 0)):.1f}g"
-                        except: val = "-"
-                    elif col_id == "capacity":
-                        try: val = f"{float(item.get('capacity', 1000)):.0f}g"
-                        except: val = "-"
-                    elif col_id == "status":
-                        val = "VERBRAUCHT" if item.get('type') == "VERBRAUCHT" else "KAUFEN" if item.get('reorder') else "Aktiv"
-                        
-                    # Zelle zeichnen
-                    if align == "center":
-                        d.text((x + w/2, page_y + 20), val, fill="#1e293b", font=font_body, anchor="mt")
-                    elif align == "right":
-                        d.text((x + w - 20, page_y + 20), val, fill="#1e293b", font=font_body_bold if col_id in ["net_weight", "gross_weight"] else font_body, anchor="rt")
-                    else: # left
-                        d.text((x + 20, page_y + 20), val, fill="#1e293b", font=font_body, anchor="lt")
-                
-                page_y += 80
-                
-            pages.append(pg)
-            
-            total_pages = len(pages)
-            for p_idx, page in enumerate(pages):
-                p_draw = ImageDraw.Draw(page)
-                footer_text = f"Seite {p_idx + 1} von {total_pages}   |   Erstellt mit VibeSpool"
-                p_draw.text((footer_x, footer_y), footer_text, fill="#94a3b8", font=font_footer, anchor="mt")
-                
-            pages[0].save(fp, "PDF", resolution=300.0, save_all=True, append_images=pages[1:])
-            
-            if messagebox.askyesno("Export erfolgreich", f"Die PDF-Datei wurde erfolgreich gespeichert unter:\n{fp}\n\nMöchtest du die Datei jetzt öffnen?", parent=self.root):
-                try:
-                    os.startfile(fp)
-                except Exception as ex:
-                    messagebox.showerror("Fehler", f"Datei konnte nicht geöffnet werden:\n{ex}", parent=self.root)
-                    
-        except Exception as e:
-            messagebox.showerror("Fehler beim PDF-Export", f"Es gab ein Problem beim Generieren der PDF-Datei:\n{e}", parent=self.root)
+        return generate_inventory_pdf(self, items, selected_cols, orientation=orientation)
 
     def import_csv(self):
         filepath = filedialog.askopenfilename(filetypes=[("CSV Dateien", "*.csv")], title="CSV Inventar importieren")
@@ -3961,6 +3484,55 @@ del "%~f0"
         except Exception as e:
             messagebox.showerror("Fehler beim Import", f"Die Datei konnte nicht gelesen werden. Ist sie evtl. noch in Excel geöffnet?\n\nDetails: {e}")
     
+    @staticmethod
+    def _normalize_visible_columns(visible_now, split):
+        split_cols = ["shelf_name", "shelf_row", "shelf_slot"]
+        visible_list = list(visible_now) if visible_now else []
+
+        if split:
+            new_visible = []
+            has_any_shelf_col = False
+            for col in visible_list:
+                if col == "location":
+                    for sc in split_cols:
+                        if sc not in new_visible:
+                            new_visible.append(sc)
+                    has_any_shelf_col = True
+                elif col in split_cols:
+                    if col not in new_visible:
+                        new_visible.append(col)
+                    has_any_shelf_col = True
+                else:
+                    if col not in new_visible:
+                        new_visible.append(col)
+
+            # Auto-Heal: Falls alle Ort-/Regalspalten (z. B. durch den früheren Neustart-Bug) fehlen, vor "status" wiederherstellen
+            if not has_any_shelf_col:
+                insert_idx = new_visible.index("status") if "status" in new_visible else len(new_visible)
+                for offset, sc in enumerate(split_cols):
+                    new_visible.insert(insert_idx + offset, sc)
+            return new_visible
+
+        new_visible = []
+        added_location = False
+        for col in visible_list:
+            if col in split_cols:
+                if not added_location and "location" not in new_visible:
+                    new_visible.append("location")
+                    added_location = True
+            elif col == "location":
+                if "location" not in new_visible:
+                    new_visible.append("location")
+                added_location = True
+            else:
+                if col not in new_visible:
+                    new_visible.append(col)
+
+        if not added_location and "location" not in new_visible:
+            insert_idx = new_visible.index("status") if "status" in new_visible else len(new_visible)
+            new_visible.insert(insert_idx, "location")
+        return new_visible
+
     def setup_context_menus(self):
         # --- 1. DAS HEADER-MENÜ (Spalten-Konfigurator) ---
         self.menu_header = tk.Menu(self.root, tearoff=0)
@@ -3971,29 +3543,7 @@ del "%~f0"
         self.menu_header.add_separator()
         
         default_visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "status"]
-        visible_now = self.settings.get("visible_columns", default_visible)
-        
-        if split:
-            new_visible = []
-            for col in visible_now:
-                if col == "location":
-                    new_visible.extend(["shelf_name", "shelf_row", "shelf_slot"])
-                elif col not in ["shelf_name", "shelf_row", "shelf_slot"]:
-                    new_visible.append(col)
-            visible_now = new_visible
-        else:
-            new_visible = []
-            added_location = False
-            for col in visible_now:
-                if col in ["shelf_name", "shelf_row", "shelf_slot"]:
-                    if not added_location:
-                        new_visible.append("location")
-                        added_location = True
-                else:
-                    new_visible.append(col)
-            if not added_location and "location" not in new_visible:
-                new_visible.append("location")
-            visible_now = new_visible
+        visible_now = self._normalize_visible_columns(self.settings.get("visible_columns", default_visible), split)
             
         self.settings["visible_columns"] = visible_now
         
@@ -4258,9 +3808,7 @@ del "%~f0"
                 new_day_total = max(0.0, current_day_total - delta)
                 hist_data[date_str] = round(new_day_total, 1)
             
-                try:
-                    with open(history_file, "w") as f: json.dump(hist_data, f, indent=4)
-                except: pass
+                save_json(history_file, hist_data)
             
             self.data_manager.save_inventory(self.inventory)
             self.refresh_table()
@@ -4292,9 +3840,7 @@ del "%~f0"
                     new_day_total = max(0.0, current_day_total + old_val)
                     hist_data[date_str] = round(new_day_total, 1)
                     
-                    try:
-                        with open(history_file, "w") as f: json.dump(hist_data, f, indent=4)
-                    except: pass
+                    save_json(history_file, hist_data)
 
                 del spool["history"][hist_idx]
                 
@@ -4318,19 +3864,34 @@ del "%~f0"
             self.menu_header.tk_popup(event.x_root, event.y_root)
             
         elif region == "cell" or region == "tree":
-            # Klick auf eine Zeile! Wir markieren die Zeile automatisch.
+            # Klick auf eine Zeile: bestehende Mehrfachauswahl erhalten, falls Zeile schon markiert ist
             row_id = self.tree.identify_row(event.y)
             if row_id:
-                self.tree.selection_set(row_id)
-                self.on_select(None)
-                
-                # --- FIX 1: Menü JEDES MAL neu aufbauen, damit es nie verschwindet! ---
+                current_sel = self.tree.selection()
+                if row_id not in current_sel:
+                    self.tree.selection_set(row_id)
+                    current_sel = (row_id,)
+
                 menu_row = tk.Menu(self.root, tearoff=0)
+                if len(current_sel) > 1:
+                    cnt = len(current_sel)
+                    menu_row.add_command(label=f"📦 {cnt} Spulen ins Lager verschieben", command=self.bulk_send_to_storage)
+                    menu_row.add_command(label=f"☀️ {cnt} Spulen als getrocknet markieren", command=self.bulk_mark_dried)
+                    menu_row.add_command(label=f"🛒 Einkaufsliste für {cnt} Spulen umschalten", command=self.bulk_toggle_reorder)
+                    menu_row.add_command(label=f"🚮 {cnt} Spulen als LEER markieren", command=self.bulk_mark_empty)
+                    menu_row.add_separator()
+                    menu_row.add_command(label=f"🏷️ Etiketten-PDF für {cnt} gewählte Spulen", command=self.quick_open_label)
+                    menu_row.add_separator()
+                    menu_row.add_command(label=f"❌ {cnt} Spulen löschen", command=self.delete_filament)
+                    menu_row.tk_popup(event.x_root, event.y_root)
+                    return
+
+                self.on_select(None)
+
                 menu_row.add_command(label="✏️ Filament bearbeiten", command=lambda: self.on_select(None))
                 menu_row.add_command(label="⚖️ Schnell-Wiegen (Brutto-Gewicht)", command=self.quick_weigh_spool)
                 menu_row.add_separator()
                 menu_row.add_command(label="🛒 Im Shop öffnen", command=self.quick_open_shop)
-                # --- NEU: Logbuch Button ---
                 menu_row.add_command(label="📜 Spulen-Logbuch öffnen", command=self.show_spool_history)
                 menu_row.add_separator()
                 menu_row.add_command(label="🔄 Quick-Swap (AMS / Trockner)", command=self.quick_swap_dialog)
@@ -4346,6 +3907,8 @@ del "%~f0"
                         label="🔥 In Filamenttrockner legen",
                         command=lambda: self.quick_move_to_custom_loc("Filamenttrockner")
                     )
+                menu_row.add_command(label="⏱️ Trockner-Timer starten", command=self.quick_start_drying_timer)
+                menu_row.add_command(label="☀️ Als getrocknet markieren (Heute)", command=self.quick_mark_dried)
                 menu_row.add_command(label="🐑 Spule klonen", command=self.clone_filament)
                 menu_row.add_separator()
                 menu_row.add_command(label="📦 Ins Lager verschieben", command=self.send_to_storage)
@@ -4464,18 +4027,174 @@ del "%~f0"
             self.refresh_table()
             self.on_select(None) # Checkbox links aktualisieren
 
-    def quick_open_label(self):
-        # Öffnet den LabelCreator und wählt direkt diese Spule aus!
+    def quick_mark_dried(self):
         sel = self.tree.selection()
-        if not sel: return
-        lbl_dialog = LabelCreatorDialog(self.root, self.inventory)
-        
-        # Simuliere einen Klick in der Liste des Label Creators
-        for idx, listbox_item in enumerate(lbl_dialog.listbox.get(0, tk.END)):
-            if listbox_item.startswith(f"[{sel[0]}]"):
-                lbl_dialog.listbox.selection_set(idx)
-                lbl_dialog.on_select(None)
-                break
+        if not sel:
+            return
+        if len(sel) > 1:
+            self.bulk_mark_dried()
+            return
+        item = next((i for i in self.inventory if str(i.get('id')) == str(sel[0])), None)
+        if not item:
+            return
+        self._push_undo_snapshot(f"Spule #{item['id']} getrocknet")
+        ts = mark_spool_dried(item)
+        self.data_manager.save_inventory(self.inventory)
+        self.refresh_table()
+        self._update_drying_status_label(item)
+        self.show_custom_toast("☀️ Als getrocknet markiert", f"#{item['id']} {item.get('brand', '')} ({item.get('material', '')})\nStand: {ts}")
+
+    def quick_start_drying_timer(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        item = next((i for i in self.inventory if str(i.get('id')) == str(sel[0])), None)
+        if not item:
+            return
+        mat = item.get('material', 'PLA') or 'PLA'
+        custom_profiles = self.settings.get("drying_profiles")
+        rec_temp, rec_hours = get_recommended_drying(mat, custom_profiles=custom_profiles)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("⏱️ Trockner-Timer starten")
+        dlg.geometry("410x245")
+        dlg.configure(bg=self.root.cget('bg'))
+        dlg.transient(self.root)
+        dlg.grab_set()
+        center_window(dlg, self.root)
+
+        frm = ttk.Frame(dlg, padding=15)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text=f"Spule #{item['id']}: {item.get('brand', '')} {mat} ({item.get('color', '')})",
+            font=FONT_BOLD,
+            wraplength=370,
+        ).pack(anchor="w", pady=(0, 6))
+
+        row_in = ttk.Frame(frm)
+        row_in.pack(fill="x", pady=6)
+        ttk.Label(row_in, text="Temperatur (°C):").pack(side="left")
+        ent_temp = ttk.Entry(row_in, width=6)
+        ent_temp.insert(0, str(rec_temp))
+        ent_temp.pack(side="left", padx=(4, 14))
+
+        ttk.Label(row_in, text="Dauer (Std):").pack(side="left")
+        ent_hours = ttk.Entry(row_in, width=6)
+        ent_hours.insert(0, f"{rec_hours:g}")
+        ent_hours.pack(side="left", padx=(4, 0))
+
+        var_save_default = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frm,
+            text=f"⭐ Als neuen Standard für '{mat}' speichern",
+            variable=var_save_default,
+        ).pack(anchor="w", pady=(10, 6))
+
+        def confirm():
+            try:
+                hours_val = float(ent_hours.get().strip().replace(",", "."))
+                temp_val = int(float(ent_temp.get().strip().replace(",", ".")))
+                if hours_val <= 0 or temp_val <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("Ungültige Eingabe", "Bitte gültige positive Zahlen eingeben.", parent=dlg)
+                return
+
+            if var_save_default.get():
+                from core.drying import get_effective_drying_profiles
+                profiles = get_effective_drying_profiles(self.settings.get("drying_profiles"))
+                existing_key = next((k for k in profiles if k.upper() == mat.upper()), mat)
+                base_cfg = profiles.get(existing_key, {"interval_days": 30, "hygroscopic": False})
+                profiles[existing_key] = {
+                    "temp": temp_val,
+                    "hours": round(hours_val, 1),
+                    "interval_days": base_cfg.get("interval_days", 30),
+                    "hygroscopic": base_cfg.get("hygroscopic", False),
+                }
+                self.settings["drying_profiles"] = profiles
+                self.data_manager.save_settings(self.settings)
+
+            self._push_undo_snapshot(f"Trockner-Timer #{item['id']}")
+            end_dt, _, dur_h = start_drying_timer(item, hours=hours_val, custom_profiles=self.settings.get("drying_profiles"))
+            self.data_manager.save_inventory(self.inventory)
+            self.refresh_table()
+            self._update_drying_status_label(item)
+            dlg.destroy()
+            self.show_custom_toast(
+                "⏱️ Trockner-Timer aktiv",
+                f"#{item['id']} {item.get('brand', '')} ({mat}): {temp_val} °C / {dur_h:g}h\nFertig um {end_dt.strftime('%H:%M')} Uhr",
+            )
+
+        btn_frm = ttk.Frame(frm)
+        btn_frm.pack(fill="x", side="bottom", pady=(10, 0))
+        ttk.Button(btn_frm, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(5, 0))
+        ttk.Button(btn_frm, text="⏱️ Timer starten", command=confirm, style="Accent.TButton").pack(side="right")
+
+    def _get_selected_items(self):
+        sel_set = {str(s) for s in self.tree.selection()}
+        return [i for i in self.inventory if str(i.get('id')) in sel_set]
+
+    def bulk_send_to_storage(self):
+        items = self._get_selected_items()
+        if not items:
+            return
+        self._push_undo_snapshot(f"{len(items)} Spulen ins Lager")
+        for item in items:
+            item['type'] = "LAGER"
+            item['loc_id'] = "-"
+        self.data_manager.save_inventory(self.inventory)
+        self.refresh_table()
+        self.broadcast_mqtt()
+        self.show_custom_toast("📦 Massenbearbeitung", f"{len(items)} Spulen ins LAGER verschoben.")
+
+    def bulk_mark_dried(self):
+        items = self._get_selected_items()
+        if not items:
+            return
+        self._push_undo_snapshot(f"{len(items)} Spulen getrocknet")
+        for item in items:
+            mark_spool_dried(item)
+        self.data_manager.save_inventory(self.inventory)
+        self.refresh_table()
+        self.show_custom_toast("☀️ Massenbearbeitung", f"{len(items)} Spulen als getrocknet markiert.")
+
+    def bulk_toggle_reorder(self):
+        items = self._get_selected_items()
+        if not items:
+            return
+        self._push_undo_snapshot(f"Einkaufsliste ({len(items)} Spulen)")
+        target_state = not all(bool(i.get('reorder', False)) for i in items)
+        for item in items:
+            item['reorder'] = target_state
+        self.data_manager.save_inventory(self.inventory)
+        self.refresh_table()
+        action_txt = "auf die Einkaufsliste gesetzt" if target_state else "von der Einkaufsliste entfernt"
+        self.show_custom_toast("🛒 Massenbearbeitung", f"{len(items)} Spulen {action_txt}.")
+
+    def bulk_mark_empty(self):
+        items = self._get_selected_items()
+        if not items:
+            return
+        if not messagebox.askyesno("Als LEER markieren", f"Sollen {len(items)} markierte Spulen als VERBRAUCHT markiert werden?", parent=self.root):
+            return
+        self._push_undo_snapshot(f"{len(items)} Spulen als LEER")
+        for item in items:
+            item['type'] = "VERBRAUCHT"
+            item['loc_id'] = "-"
+        self.data_manager.save_inventory(self.inventory)
+        self.refresh_table()
+        self.broadcast_mqtt()
+        self.clear_inputs()
+        self.show_custom_toast("🚮 Massenbearbeitung", f"{len(items)} Spulen als VERBRAUCHT markiert.")
+
+    def quick_open_label(self):
+        # Öffnet den LabelCreator und wählt direkt die markierte(n) Spule(n) aus!
+        sel = self.tree.selection()
+        if not sel:
+            return
+        LabelCreatorDialog(self.root, self.inventory, app_instance=self, preselected_ids=list(sel))
 
     def quick_open_shop(self):
         # 1. Wir schauen zuerst, ob im Eingabefeld ein Link steht (beim Bearbeiten)
@@ -4531,1041 +4250,28 @@ del "%~f0"
         new_val = history.get(today, 0.0) + float(amount_g)
         history[today] = max(0.0, new_val)
         
-        with open(history_file, "w") as f:
-            json.dump(history, f, indent=4)
+        save_json(history_file, history)
 
     def open_bambu_cloud_sync(self):
-        """Versucht erst den direkten Token-Login, sonst Login-Maske."""
-        saved_access_token = self.settings.get("bambu_cloud_access_token")
-        
-        if saved_access_token:
-            def auto_login_thread():
-                from core.bambu_cloud import BambuCloudAPI
-                cloud = BambuCloudAPI()
-                # Wir überspringen den Login komplett und setzen direkt den Schlüssel!
-                cloud.set_auth_token(saved_access_token)
-                
-                # Testen, ob wir mit dem Token direkt an die Historie kommen
-                h_success, h_data = cloud.fetch_print_history(limit=15)
-                if h_success:
-                    self.root.after(0, lambda: self._process_cloud_history(h_data, None))
-                else:
-                    # Nur wenn der 90-Tage-Schlüssel wirklich abgelaufen ist -> Login zeigen
-                    self.root.after(0, self._show_cloud_login_dialog)
-
-            threading.Thread(target=auto_login_thread, daemon=True).start()
-        else:
-            self._show_cloud_login_dialog()
+        return _open_bambu_cloud_sync(self)
 
     def _show_cloud_login_dialog(self):
-        """Öffnet den Login-Dialog für die Bambu Cloud mit Passwort-Speicher-Option."""
-        dialog = tk.Toplevel(self.root)
-        dialog.title("☁️ Bambu Cloud Login")
-        dialog.geometry("450x550")
-        dialog.configure(bg=self.root.cget('bg'))
-        center_window(dialog, self.root)
-        
-        ttk.Label(dialog, text="Bambu Cloud Login", font=("Segoe UI", 16, "bold"), foreground="#0078d7").pack(pady=(15, 5))
-        
-        frm = ttk.Frame(dialog, padding=20)
-        frm.pack(fill="both", expand=True)
-        
-        ttk.Label(frm, text="Bambu E-Mail:").pack(anchor="w")
-        ent_email = ttk.Entry(frm, width=40)
-        ent_email.pack(fill="x", pady=(0, 10))
-        ent_email.insert(0, self.settings.get("bambu_cloud_email", ""))
-        
-        ttk.Label(frm, text="Passwort:").pack(anchor="w")
-        ent_pass = ttk.Entry(frm, width=40, show="*")
-        ent_pass.pack(fill="x", pady=(0, 5))
-        # Passwort laden falls gespeichert
-        ent_pass.insert(0, self.settings.get("bambu_cloud_password", "")) 
-        
-        # NEU: Checkbox für Passwort speichern
-        self.var_save_pass = tk.BooleanVar(value=True if self.settings.get("bambu_cloud_password") else False)
-        chk_save = ttk.Checkbutton(frm, text="Passwort lokal speichern", variable=self.var_save_pass)
-        chk_save.pack(anchor="w", pady=(0, 15))
-        
-        lbl_status = ttk.Label(frm, text="", foreground="#bbb", wraplength=350)
-        lbl_status.pack(pady=5)
-
-        def perform_sync():
-            email = ent_email.get().strip()
-            password = ent_pass.get().strip()
-            
-            if not email or not password:
-                lbl_status.config(text="Bitte Daten eingeben!", foreground="red")
-                return
-            
-            # Daten merken
-            self.settings["bambu_cloud_email"] = email
-            self.settings["bambu_cloud_password"] = password if self.var_save_pass.get() else ""
-            self.data_manager.save_settings(self.settings)
-            
-            lbl_status.config(text="Verbindung wird aufgebaut...", foreground="#0078d7")
-            
-            def cloud_thread(auth_code=None):
-                cloud = BambuCloudAPI()
-                success, tokens = cloud.login(email, password, auth_code)
-                
-                if success and isinstance(tokens, dict):
-                    # WICHTIG: Wir speichern den 90-Tage Access-Token!
-                    self.settings["bambu_cloud_access_token"] = tokens.get("access", "")
-                    self.data_manager.save_settings(self.settings)
-                    
-                    self.root.after(0, lambda: lbl_status.config(text="Lade Historie...", foreground="#0078d7"))
-                    h_success, h_data = cloud.fetch_print_history(limit=15)
-                    if h_success:
-                        self.root.after(0, lambda: self._process_cloud_history(h_data, dialog))
-                else:
-                    msg_str = str(tokens).lower()
-                    if tokens == "2FA_REQUIRED" or "code" in msg_str:
-                        self.root.after(0, ask_for_2fa)
-                    else:
-                        self.root.after(0, lambda: lbl_status.config(text=f"Fehler: {tokens}", foreground="red"))
-
-            def ask_for_2fa():
-                code = simpledialog.askstring("🔒 Bambu 2FA", "Code aus der E-Mail eingeben:", parent=dialog)
-                if code:
-                    lbl_status.config(text="Prüfe Code...", foreground="#0078d7")
-                    threading.Thread(target=lambda: cloud_thread(code), daemon=True).start()
-
-            threading.Thread(target=lambda: cloud_thread(None), daemon=True).start()
-
-        ttk.Button(frm, text="🔄 Login mit E-Mail & Passwort", command=perform_sync, style="Accent.TButton").pack(fill="x", pady=10)
-
-        # --- NEU: DER BROWSER-LOGIN BEREICH ---
-        ttk.Separator(frm, orient="horizontal").pack(fill="x", pady=15)
-        ttk.Label(frm, text="Alternative: Sicherer Browser-Login", font=("Segoe UI", 9, "bold")).pack(pady=(0,5))
-        
-        def start_browser_login():
-            lbl_status.config(text="🌐 Bitte im Browser anmelden...", foreground="#0078d7")
-            
-            def on_complete(success, message):
-                if success:
-                    # Token in Settings speichern
-                    self.settings["bambu_cloud_access_token"] = message
-                    self.data_manager.save_settings(self.settings)
-                    lbl_status.config(text="✅ Login erfolgreich! Lade Daten...", foreground="green")
-                    
-                    # Historie direkt laden
-                    cloud = BambuCloudAPI()
-                    cloud.set_auth_token(message)
-                    h_success, h_data = cloud.fetch_print_history(limit=15)
-                    if h_success:
-                        self.root.after(0, lambda: self._process_cloud_history(h_data, dialog))
-                else:
-                    lbl_status.config(text=f"❌ Fehler: {message}", foreground="red")
-
-            cloud_api = BambuCloudAPI()
-            cloud_api.login_via_browser(on_complete)
-
-        ttk.Button(frm, text="🌐 Anmelden via MakerWorld / Bambu Lab", command=start_browser_login).pack(fill="x", pady=5)
+        return _show_cloud_login_dialog_ui(self)
 
     def _resolve_cloud_job_source(self, job, override_source=None):
-        """Ermittelt für einen Cloud-Druckauftrag den zugehörigen Drucker bzw. externen Lagerort (z.B. Filamenttrockner)."""
-        job_dev_id = str(job.get("deviceId", "")).strip()
-        job_dev_name = str(job.get("deviceName", "")).strip()
-        printers = self.settings.get("printers", [])
-        custom_locs = [x.strip() for x in self.settings.get("custom_locs", "").split(",") if x.strip()]
-        cloud_map = self.settings.get("cloud_device_map", {})
-
-        if override_source:
-            source_key = override_source
-        elif job_dev_id and job_dev_id in cloud_map:
-            source_key = cloud_map[job_dev_id]
-        else:
-            source_key = "AUTO"
-
-        printer = None
-        ams_ids = []
-        ext_loc = ""
-        force_external = False
-        display_label = job_dev_name or "Standard"
-
-        if source_key.startswith("LOC:"):
-            loc_name = source_key[4:]
-            ext_loc = loc_name
-            force_external = True
-            display_label = f"📍 {loc_name}"
-            return printer, ams_ids, ext_loc, force_external, source_key, display_label
-
-        if source_key.startswith("PRN:"):
-            p_id = source_key[4:]
-            printer = next((p for p in printers if str(p.get("id")) == p_id), None)
-            if printer:
-                ams_ids = printer.get("ams_ids", [])
-                ext_loc = printer.get("external_loc", "")
-                if not ams_ids and not ext_loc and custom_locs:
-                    ext_loc = custom_locs[0]
-                force_external = (len(ams_ids) == 0)
-                display_label = f"{printer.get('name', 'Drucker')}" + (f" ({ext_loc})" if force_external and ext_loc else "")
-                return printer, ams_ids, ext_loc, force_external, source_key, display_label
-
-        # AUTO-Erkennung anhand Seriennummer oder Name
-        if job_dev_id:
-            printer = next((p for p in printers if str(p.get("serial", "")).strip().upper() == job_dev_id.upper()), None)
-        if not printer and job_dev_name:
-            printer = next((p for p in printers if str(p.get("name", "")).strip().lower() == job_dev_name.lower()), None)
-
-        if printer:
-            ams_ids = printer.get("ams_ids", [])
-            ext_loc = printer.get("external_loc", "")
-            if not ams_ids and not ext_loc and custom_locs:
-                ext_loc = custom_locs[0]
-            force_external = (len(ams_ids) == 0)
-            source_key = f"PRN:{printer.get('id')}"
-            display_label = f"{printer.get('name', 'Drucker')}" + (f" ({ext_loc})" if force_external and ext_loc else "")
-            return printer, ams_ids, ext_loc, force_external, source_key, display_label
-
-        # Falls job_dev_id vorhanden ist, aber nicht auf Drucker 1 (mit Seriennummer) passt -> Zweitdrucker!
-        printers_with_serial = [p for p in printers if str(p.get("serial", "")).strip()]
-        if job_dev_id and printers_with_serial:
-            unassigned_prn = next((p for p in printers if not str(p.get("serial", "")).strip() and (p.get("external_loc") or not p.get("ams_ids"))), None)
-            if not unassigned_prn:
-                unassigned_prn = next((p for p in printers if not str(p.get("serial", "")).strip()), None)
-            if unassigned_prn:
-                printer = unassigned_prn
-                ams_ids = printer.get("ams_ids", [])
-                ext_loc = printer.get("external_loc", "") or (custom_locs[0] if (not ams_ids and custom_locs) else "")
-                force_external = (len(ams_ids) == 0)
-                source_key = f"PRN:{printer.get('id')}"
-                display_label = f"{printer.get('name', 'Drucker')}" + (f" ({ext_loc})" if force_external and ext_loc else "")
-                return printer, ams_ids, ext_loc, force_external, source_key, display_label
-
-            # Falls alle konfigurierten Drucker andere Seriennummern haben und AMS 1 bereits vergeben ist:
-            if any(1 in p.get("ams_ids", []) for p in printers_with_serial):
-                ext_loc = custom_locs[0] if custom_locs else ""
-                force_external = True
-                source_key = f"LOC:{ext_loc}" if ext_loc else "AUTO"
-                display_label = f"📍 {ext_loc}" if ext_loc else (job_dev_name or "Zweitdrucker (Extern)")
-                return None, [], ext_loc, force_external, source_key, display_label
-
-        # Allgemeiner Fallback
-        if len(printers) == 1:
-            printer = printers[0]
-            ams_ids = printer.get("ams_ids", [])
-            ext_loc = printer.get("external_loc", "") or (custom_locs[0] if (not ams_ids and custom_locs) else "")
-            force_external = (len(ams_ids) == 0)
-            display_label = printer.get("name", "Drucker")
-        else:
-            ext_loc = custom_locs[0] if custom_locs else ""
-            if job_dev_name:
-                display_label = job_dev_name
-            elif len(job_dev_id) >= 4:
-                display_label = f"Gerät ...{job_dev_id[-4:]}"
-            else:
-                display_label = "Standard"
-
-        return printer, ams_ids, ext_loc, force_external, source_key, display_label
+        return _resolve_cloud_job_source_logic(self, job, override_source=override_source)
 
     def _find_best_external_spool(self, ext_loc, job_date_str=None, mapping_entry=None):
-        """Sucht die passende Spule im externen Halter / Filamenttrockner (inkl. Zeitmaschine & Material-Abgleich)."""
-        from datetime import datetime
-        import os, json
-
-        custom_locs = [x.strip() for x in self.settings.get("custom_locs", "").split(",") if x.strip()]
-        search_locs = []
-        if ext_loc:
-            search_locs.append(ext_loc)
-        for c in custom_locs:
-            if c not in search_locs:
-                search_locs.append(c)
-
-        # 1. Aktuell dort liegende Spulen prüfen
-        for loc in search_locs:
-            candidates = [s for s in self.inventory if s.get('type') == loc and s.get('type') != 'VERBRAUCHT']
-            if len(candidates) == 1:
-                return candidates[0], loc
-            elif len(candidates) > 1:
-                if mapping_entry:
-                    f_type = str(mapping_entry.get("filamentType", "")).strip().upper()
-                    if f_type:
-                        mat_match = next((s for s in candidates if str(s.get("material", "")).strip().upper() == f_type), None)
-                        if mat_match:
-                            return mat_match, loc
-                return candidates[0], loc
-
-        # 2. Zeitmaschine (ams_snapshots.json) prüfen, falls Spule inzwischen zurück ins Regal gelegt wurde
-        if job_date_str and search_locs:
-            snap_file = os.path.join(getattr(self.data_manager, 'base_dir', ''), "ams_snapshots.json")
-            if os.path.exists(snap_file):
-                try:
-                    with open(snap_file, "r") as f:
-                        snaps = json.load(f)
-                    try:
-                        job_dt = datetime.strptime(job_date_str, "%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        try:
-                            job_dt = datetime.strptime(job_date_str, "%Y-%m-%d %H:%M")
-                        except Exception:
-                            job_dt = datetime.now()
-
-                    closest_key = None
-                    min_diff = None
-                    for snap_time_str in snaps.keys():
-                        try:
-                            snap_dt = datetime.strptime(snap_time_str, "%Y-%m-%d %H:%M:%S")
-                            diff = abs((job_dt - snap_dt).total_seconds())
-                            if min_diff is None or diff < min_diff:
-                                min_diff = diff
-                                closest_key = snap_time_str
-                        except Exception:
-                            pass
-
-                    if closest_key:
-                        for loc in search_locs:
-                            spool_id = snaps[closest_key].get(f"EXT_{loc}")
-                            if spool_id:
-                                found = next((s for s in self.inventory if str(s.get('id')) == str(spool_id) and s.get('type') != 'VERBRAUCHT'), None)
-                                if found:
-                                    return found, loc
-                except Exception:
-                    pass
-
-        return None, (ext_loc or (custom_locs[0] if custom_locs else ""))
+        return _find_best_external_spool_logic(self, ext_loc, job_date_str=job_date_str, mapping_entry=mapping_entry)
 
     def _ask_for_smart_deduction(self, job, parent_win, tree_widget, refresh_tree=None, override_source=None):
-        job_id = str(job.get('id', ''))
-        
-        from datetime import datetime
-        job_date_str = job.get('date', datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        job_day = job_date_str.split(" ")[0] 
-        
-        side_panel = getattr(parent_win, 'side_panel', None)
-        main_content = getattr(parent_win, 'main_content', None)
-        if not side_panel or not main_content: return
-        
-        for widget in side_panel.winfo_children():
-            widget.destroy()
-            
-        side_panel.pack(side="right", fill="y", before=main_content)
-        
-        header = ttk.Frame(side_panel)
-        header.pack(fill="x", pady=10, padx=10)
-        ttk.Label(header, text="🧠 Smart-Match", font=("Segoe UI", 12, "bold")).pack(side="left")
-        ttk.Button(header, text="❌", width=3, command=side_panel.pack_forget).pack(side="right")
-        ttk.Separator(side_panel, orient="horizontal").pack(fill="x")
+        return _show_smart_deduction_panel_ui(self, job, parent_win, tree_widget, refresh_tree=refresh_tree, override_source=override_source)
 
-        content_frm = ttk.Frame(side_panel, padding=15)
-        content_frm.pack(fill="both", expand=True)
-
-        model = job.get('name', 'Unbekannt')
-        total_weight = job.get('weight', 0.0)
-        mappings = job.get('mapping', [])
-        job_dev_id = str(job.get("deviceId", "")).strip()
-
-        ttk.Label(content_frm, text=f"{model}", font=("Segoe UI", 11, "bold"), wraplength=400, justify="center").pack(pady=(5, 5))
-        
-        # Drucker & Quelle (AMS vs. Filamenttrockner / Externe Spule) ermitteln
-        printer, ams_ids, ext_loc, force_external, active_source_key, _ = self._resolve_cloud_job_source(job, override_source=override_source)
-
-        try: duration = float(job.get('duration_h', 0.0) or 0.0)
-        except: duration = 0.0
-        
-        kwh_price = float(self.settings.get("kwh_price", 0.30))
-        
-        # Drucker-spezifische Werte mit globalem Fallback
-        watts = 150
-        if printer and printer.get("printer_watts") not in (None, ""):
-            try: watts = int(printer.get("printer_watts"))
-            except: pass
-        else:
-            watts = int(self.settings.get("printer_watts", 150))
-            
-        wear_price = 0.20
-        if printer and printer.get("wear_per_hour") not in (None, ""):
-            try: wear_price = float(printer.get("wear_per_hour"))
-            except: pass
-        else:
-            wear_price = float(self.settings.get("wear_per_hour", 0.20))
-            
-        strom_kosten = duration * (watts / 1000.0) * kwh_price
-        
-        info_str = f"Verbrauch: {total_weight}g"
-        if duration > 0: info_str += f"\nZeit: {duration:.1f}h | Strom: {strom_kosten:.2f} €"
-        ttk.Label(content_frm, text=info_str, font=("Segoe UI", 9), foreground="#0078D7", justify="center").pack(pady=5)
-
-        # --- NEU: Drucker / Quelle Schnellauswahl (merkt sich Zuordnung für diesen Cloud-Drucker automatisch!) ---
-        src_frm = ttk.LabelFrame(content_frm, text="🖨️ Drucker / Material-Quelle", padding=6)
-        src_frm.pack(fill="x", pady=(4, 10))
-
-        source_options = []
-        source_key_map = {}
-
-        auto_lbl = "🤖 Automatisch erkennen"
-        source_options.append(auto_lbl)
-        source_key_map[auto_lbl] = "AUTO"
-
-        for p in self.settings.get("printers", []):
-            p_ams = p.get("ams_ids", [])
-            p_ext = p.get("external_loc", "")
-            if p_ams:
-                ams_txt = ", ".join(f"AMS {a}" for a in p_ams)
-                desc = f"{ams_txt}" + (f" / {p_ext}" if p_ext else "")
-            elif p_ext:
-                desc = f"Extern: {p_ext}"
-            else:
-                desc = "Ohne AMS / Extern"
-            lbl = f"🖨️ {p.get('name', 'Drucker')} ({desc})"
-            source_options.append(lbl)
-            source_key_map[lbl] = f"PRN:{p.get('id')}"
-
-        custom_locs = [x.strip() for x in self.settings.get("custom_locs", "").split(",") if x.strip()]
-        for loc in custom_locs:
-            lbl = f"📍 Direkt aus: {loc} (Externe Spule)"
-            source_options.append(lbl)
-            source_key_map[lbl] = f"LOC:{loc}"
-
-        combo_src = ttk.Combobox(src_frm, values=source_options, state="readonly", font=("Segoe UI", 9))
-        combo_src.pack(fill="x")
-
-        selected_src_lbl = next((lbl for lbl, k in source_key_map.items() if k == active_source_key), auto_lbl)
-        combo_src.set(selected_src_lbl)
-
-        def on_source_change(event=None):
-            chosen_lbl = combo_src.get()
-            chosen_key = source_key_map.get(chosen_lbl, "AUTO")
-            if job_dev_id:
-                cloud_map = self.settings.get("cloud_device_map", {})
-                if chosen_key == "AUTO":
-                    cloud_map.pop(job_dev_id, None)
-                else:
-                    cloud_map[job_dev_id] = chosen_key
-                self.settings["cloud_device_map"] = cloud_map
-                # Falls ein Drucker ohne bisherige Seriennummer gewählt wurde, Seriennummer gleich hinterlegen
-                if chosen_key.startswith("PRN:"):
-                    p_id = chosen_key[4:]
-                    for p in self.settings.get("printers", []):
-                        if str(p.get("id")) == p_id and not str(p.get("serial", "")).strip():
-                            p["serial"] = job_dev_id
-                self.data_manager.save_settings(self.settings)
-                if refresh_tree:
-                    try: refresh_tree()
-                    except Exception: pass
-            self._ask_for_smart_deduction(job, parent_win, tree_widget, refresh_tree, override_source=chosen_key)
-
-        combo_src.bind("<<ComboboxSelected>>", on_source_change)
-
-        from core.logic import calculate_net_weight
-        import re
-
-        def format_spool_item(s):
-            net = calculate_net_weight(s.get('weight_gross', '0'), s.get('spool_id', -1), self.spools, s.get('empty_weight'))
-            color_clean = re.sub(r'\s*\(\s*#[0-9a-fA-F]{6}\s*\)', '', s.get('color', '')).strip()
-            s_type = str(s.get('type', 'LAGER'))
-            s_loc = str(s.get('loc_id', '-'))
-            if s_type.startswith("AMS"):
-                loc_info = f"{s_type}-{s_loc}"
-            elif s_loc and s_loc != "-":
-                loc_info = f"{s_type} {s_loc}"
-            else:
-                loc_info = s_type
-            return f"[{s['id']}] {s.get('brand')} {color_clean} ({net}g) [{loc_info}]"
-
-        active_spools = [s for s in self.inventory if s.get('type') != 'VERBRAUCHT']
-        spool_list = [format_spool_item(s) for s in active_spools]
-
-        if not mappings:
-            mappings = [{"ams": -1, "weight": total_weight}]
-            
-        valid_mappings = [m for m in mappings if m.get('weight', 0) > 0]
-        if not valid_mappings:
-            valid_mappings = [{"ams": -1, "weight": total_weight}]
-
-        entries = []
-        for m in valid_mappings:
-            row = ttk.Frame(content_frm)
-            row.pack(fill="x", pady=5)
-            
-            raw_ams = m.get('ams', -1)
-            ams_id_field = m.get('amsId', -1)
-            slot_id_field = m.get('slotId', -1)
-            weight = round(m.get('weight', 0.0), 1)
-            best_match = None
-            
-            local_ams_idx = raw_ams // 4 if raw_ams >= 0 else -1
-            is_external = (
-                force_external
-                or raw_ams in (-1, 254, 255)
-                or ams_id_field in (254, 255)
-                or slot_id_field in (254, 255)
-                or (printer is not None and local_ams_idx >= len(ams_ids))
-            )
-
-            row_spool_list = list(spool_list)
-
-            if not is_external:
-                if printer and local_ams_idx < len(ams_ids):
-                    global_ams_id = ams_ids[local_ams_idx]
-                else:
-                    global_ams_id = local_ams_idx + 1
-                slot_num = (raw_ams % 4) + 1
-                ams_name = f"AMS {global_ams_id}"
-                lbl_text = f"{ams_name} Slot {slot_num}:"
-                
-                # --- DIE ZEITMASCHINE (SMART AMS MEMORY) ---
-                import os, json
-                snap_file = os.path.join(getattr(self.data_manager, 'base_dir', ''), "ams_snapshots.json")
-                if os.path.exists(snap_file):
-                    try:
-                        with open(snap_file, "r") as f:
-                            snaps = json.load(f)
-                            
-                        try: job_dt = datetime.strptime(job_date_str, "%Y-%m-%d %H:%M:%S")
-                        except:
-                            try: job_dt = datetime.strptime(job_date_str, "%Y-%m-%d %H:%M")
-                            except: job_dt = datetime.now()
-                            
-                        closest_key = None
-                        min_diff = None
-                        
-                        for snap_time_str, snap_data in snaps.items():
-                            try:
-                                snap_dt = datetime.strptime(snap_time_str, "%Y-%m-%d %H:%M:%S")
-                                diff = abs((job_dt - snap_dt).total_seconds())
-                                if min_diff is None or diff < min_diff:
-                                    min_diff = diff
-                                    closest_key = snap_time_str
-                            except: pass
-                            
-                        if closest_key:
-                            target_key = f"{ams_name}_{slot_num}"
-                            spool_id = snaps[closest_key].get(target_key)
-                            if spool_id:
-                                best_match = next((s for s in self.inventory if str(s.get('id')) == spool_id), None)
-                    except: pass
-                
-                # Fallback: Aktuelle Spule im AMS-Slot
-                if not best_match:
-                    best_match = next((s for s in self.inventory if s.get('type') == ams_name and str(s.get('loc_id')) == str(slot_num)), None)
-            else:
-                best_match, matched_loc = self._find_best_external_spool(ext_loc, job_date_str=job_date_str, mapping_entry=m)
-                lbl_text = f"Extern ({matched_loc}):" if matched_loc else "Extern/Trockner:"
-                # Bei externem Druck / Trockner sortieren wir Spulen aus dem Trockner/Zusatz-Orten nach ganz oben im Dropdown!
-                ext_priority = [format_spool_item(s) for s in active_spools if s.get('type') == matched_loc or s.get('type') in custom_locs]
-                ext_rest = [format_spool_item(s) for s in active_spools if not (s.get('type') == matched_loc or s.get('type') in custom_locs)]
-                row_spool_list = ext_priority + ext_rest
-
-            ttk.Label(row, text=lbl_text, width=16, font=("Segoe UI", 9, "bold")).pack(side="left")
-            
-            combo = ttk.Combobox(row, values=row_spool_list, width=26, font=("Segoe UI", 9))
-            combo.pack(side="left", padx=5, fill="x", expand=True)
-            
-            if best_match:
-                target_prefix = f"[{best_match['id']}] "
-                for sp_item in row_spool_list:
-                    if sp_item.startswith(target_prefix):
-                        combo.set(sp_item)
-                        break
-            elif row_spool_list:
-                combo.current(0)
-                
-            ent_w = ttk.Entry(row, width=6, justify="right", font=("Segoe UI", 9, "bold"))
-            ent_w.pack(side="left")
-            ent_w.insert(0, str(weight))
-            ttk.Label(row, text="g").pack(side="left")
-            
-            entries.append({"combo": combo, "weight_entry": ent_w})
-
-        def confirm():
-            total_deducted = 0
-            total_mat_cost = 0.0
-            for e in entries:
-                sel = e["combo"].get()
-                try: w_val = float(e["weight_entry"].get().replace(',', '.'))
-                except ValueError: continue
-                
-                if w_val <= 0: continue
-                
-                if sel and sel.startswith("["):
-                    spool_id = sel.split("]")[0][1:]
-                    item = next((i for i in self.inventory if str(i['id']) == spool_id), None)
-                    if item:
-                        old_gross = float(item.get('weight_gross', 0.0))
-                        item['weight_gross'] = round(max(0.0, old_gross - w_val), 1)
-
-                        mat_cost = 0.0
-                        try:
-                            sp_price = float(str(item.get('price', '0')).replace(',', '.')) or 0.0
-                            sp_cap = float(str(item.get('capacity', '1000'))) or 1000.0
-                            if sp_cap > 0: mat_cost = w_val * (sp_price / sp_cap)
-                        except: pass
-                        total_mat_cost += mat_cost
-
-                        anteil = w_val / total_weight if total_weight > 0 else 1.0
-                        
-                        echte_kosten = mat_cost + (strom_kosten * anteil) + ((duration * wear_price) * anteil)
-                        margin_percent = int(self.settings.get("profit_margin", 0))
-                        vk_preis = echte_kosten * (1 + (margin_percent / 100.0))
-
-                        if "history" not in item: item["history"] = []
-                        item["history"].append({
-                            "date": job_date_str,
-                            "action": f"Cloud: {model}",
-                            "change": f"-{w_val}g",
-                            "cost": f"{echte_kosten:.2f} €",
-                            "sell_price": f"{vk_preis:.2f} €" if margin_percent > 0 else "-"
-                        })
-                        total_deducted += w_val
-
-            if total_deducted > 0:
-                self.log_consumption(total_deducted, specific_date=job_day)
-                self.data_manager.save_inventory(self.inventory)
-                self.refresh_table()
-                
-                deducted = self.settings.get("deducted_cloud_jobs", [])
-                if job_id not in deducted:
-                    deducted.append(job_id)
-                    self.settings["deducted_cloud_jobs"] = deducted
-                    self.data_manager.save_settings(self.settings)
-                
-                if refresh_tree:
-                    try: refresh_tree() 
-                    except Exception: pass
-                
-                side_panel.pack_forget()
-                anteil = total_deducted / total_weight if total_weight > 0 else 1.0
-                
-                if hasattr(self, "show_custom_toast"):
-                    self.show_custom_toast("💰 Filament verrechnet", f"Verbrauch: {total_deducted:.1f}g\nGesamtkosten: {total_mat_cost + (strom_kosten * anteil) + ((duration * wear_price) * anteil):.2f} €")
-            else:
-                from tkinter import messagebox
-                messagebox.showerror("Fehler", "Es wurden keine gültigen Gewichte eingetragen.", parent=parent_win)
-
-        ttk.Button(content_frm, text="✅ Jetzt Abziehen", style="Accent.TButton", command=confirm).pack(side="bottom", pady=15)
-
-
-    def _build_cloud_deduction_ui(self, content, job, parent_win, tree_widget, refresh_tree=None):
-
-        model = job['name']
-        total_weight = job['weight']
-        mappings = job.get('mapping', [])
-        job_id = str(job.get('id', ''))
-
-        printer, ams_ids, ext_loc, force_external, _, _ = self._resolve_cloud_job_source(job)
-
-        ttk.Label(content, text=f"Druck: {model}", font=("Segoe UI", 12, "bold"), wraplength=350, justify="center").pack(pady=(10, 5))
-        
-        # --- NEU: Stromkosten berechnen ---
-        duration = job.get('duration_h', 0.0)
-        kwh_price = float(self.settings.get("kwh_price", 0.30))
-        
-        # Drucker-spezifische Werte mit globalem Fallback
-        watts = 150
-        if printer and printer.get("printer_watts") not in (None, ""):
-            try: watts = int(printer.get("printer_watts"))
-            except: pass
-        else:
-            watts = int(self.settings.get("printer_watts", 150))
-            
-        wear_price = 0.20
-        if printer and printer.get("wear_per_hour") not in (None, ""):
-            try: wear_price = float(printer.get("wear_per_hour"))
-            except: pass
-        else:
-            wear_price = float(self.settings.get("wear_per_hour", 0.20))
-            
-        strom_kosten = duration * (watts / 1000.0) * kwh_price
-        
-        info_str = f"Verbrauch: {total_weight}g"
-        if duration > 0: info_str += f"  |  Zeit: {duration:.1f}h  |  Strom: {strom_kosten:.2f} €"
-        ttk.Label(content, text=info_str, font=("Segoe UI", 10), foreground="#0078D7", justify="center", wraplength=350).pack(pady=5)
-
-        frm = ttk.LabelFrame(content, text="Verwendete Spulen zuweisen", padding=10)
-        frm.pack(fill="both", expand=True, pady=10)
-
-        # 1. Spulen-Liste formatieren
-        from core.logic import calculate_net_weight
-        spool_list = []
-        for s in self.inventory:
-            if s.get('type') == 'VERBRAUCHT': continue
-            net = calculate_net_weight(s.get('weight_gross', '0'), s.get('spool_id', -1), self.spools, s.get('empty_weight'))
-            color_clean = re.sub(r'\s*\(\s*#[0-9a-fA-F]{6}\s*\)', '', s.get('color', '')).strip()
-            spool_list.append(f"[{s['id']}] {s.get('brand')} {color_clean} ({net}g)")
-
-        # 2. Multi-Color Fallback (Falls API keine Daten liefert)
-        if not mappings:
-            mappings = [{"ams": -1, "weight": total_weight}]
-            
-        valid_mappings = [m for m in mappings if m.get('weight', 0) > 0]
-        if not valid_mappings:
-            valid_mappings = [{"ams": -1, "weight": total_weight}]
-
-        entries = []
-        
-        # 3. Für JEDE vom Drucker gemeldete Farbe eine Zeile generieren!
-        for m in valid_mappings:
-            row = ttk.Frame(frm)
-            row.pack(fill="x", pady=5)
-            
-            raw_ams = m.get('ams', -1)
-            ams_id_field = m.get('amsId', -1)
-            slot_id_field = m.get('slotId', -1)
-            weight = round(m.get('weight', 0.0), 1)
-            
-            best_match = None
-            local_ams_idx = raw_ams // 4 if raw_ams >= 0 else -1
-            is_external = (
-                force_external
-                or raw_ams in (-1, 254, 255)
-                or ams_id_field in (254, 255)
-                or slot_id_field in (254, 255)
-                or (printer is not None and local_ams_idx >= len(ams_ids))
-            )
-            
-            if not is_external:
-                if printer and local_ams_idx < len(ams_ids):
-                    global_ams_id = ams_ids[local_ams_idx]
-                else:
-                    global_ams_id = local_ams_idx + 1
-                slot_num = (raw_ams % 4) + 1
-                ams_name = f"AMS {global_ams_id}"
-                lbl_text = f"{ams_name} Slot {slot_num}:"
-                
-                # Wir suchen direkt, was aktuell in VibeSpool auf diesem Slot liegt!
-                best_match = next((s for s in self.inventory if s.get('type') == ams_name and str(s.get('loc_id')) == str(slot_num)), None)
-            else:
-                best_match, matched_loc = self._find_best_external_spool(ext_loc, job_date_str=job.get('date'), mapping_entry=m)
-                lbl_text = f"Extern ({matched_loc}):" if matched_loc else "Extern/Spule:"
-
-            ttk.Label(row, text=lbl_text, width=12, font=("Segoe UI", 9, "bold")).pack(side="left")
-            
-            combo = ttk.Combobox(row, values=spool_list, width=22, font=("Segoe UI", 9))
-            combo.pack(side="left", padx=5, fill="x", expand=True)
-            
-            # Die vorgeschlagene Spule automatisch eintragen
-            if best_match:
-                for sp_item in spool_list:
-                    if sp_item.startswith(f"[{best_match['id']}]"):
-                        combo.set(sp_item)
-                        break
-            elif spool_list:
-                combo.current(0)
-                
-            ent_w = ttk.Entry(row, width=6, justify="right", font=("Segoe UI", 9, "bold"))
-            ent_w.pack(side="left")
-            ent_w.insert(0, str(weight))
-            ttk.Label(row, text=" g").pack(side="left")
-            
-            entries.append({"combo": combo, "weight_entry": ent_w})
-
-        def confirm():
-            total_deducted = 0
-            mat_cost = 0.0
-            for e in entries:
-                sel = e["combo"].get()
-                try:
-                    w_val = float(e["weight_entry"].get().replace(',', '.'))
-                except ValueError: continue
-                
-                if w_val <= 0: continue
-                
-                if sel and sel.startswith("["):
-                    spool_id = sel.split("]")[0][1:]
-                    item = next((i for i in self.inventory if str(i['id']) == spool_id), None)
-                    if item:
-                        old_gross = float(item.get('weight_gross', 0.0))
-                        new_gross = max(0.0, old_gross - w_val)
-                        item['weight_gross'] = round(new_gross, 1)
-
-                        # --- Kosten exakt berechnen! ---
-                        spool_mat_cost = 0.0
-                        try:
-                            spool_price = float(str(item.get('price', '0')).replace(',', '.')) or 0.0
-                            spool_capacity = float(str(item.get('capacity', '1000'))) or 1000.0
-                            if spool_capacity > 0: spool_mat_cost = w_val * (spool_price / spool_capacity)
-                        except: pass
-                        
-                        mat_cost += spool_mat_cost
-
-                        # Strom, Verschleiß & Marge anteilig berechnen (wichtig bei Multi-Color!)
-                        anteil = w_val / total_weight if total_weight > 0 else 1.0
-                        strom_anteil = strom_kosten * anteil
-                        
-                        wear_anteil = (duration * wear_price) * anteil
-                        
-                        echte_kosten = spool_mat_cost + strom_anteil + wear_anteil
-                        
-                        margin_percent = int(self.settings.get("profit_margin", 0))
-                        vk_preis = echte_kosten * (1 + (margin_percent / 100.0))
-
-                        if "history" not in item: item["history"] = []
-                        item["history"].append({
-                            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            "action": f"Cloud: {model}",
-                            "change": f"-{w_val}g",
-                            "cost": f"{echte_kosten:.2f} €",
-                            "sell_price": f"{vk_preis:.2f} €" if margin_percent > 0 else "-" # VK-Preis speichern!
-                        })
-                        total_deducted += w_val
-
-            if total_deducted > 0:
-                # --- FIX: Den Cloud-Verbrauch auch an das Balkendiagramm senden! ---
-                self.log_consumption(total_deducted)
-                
-                self.data_manager.save_inventory(self.inventory)
-                self.refresh_table()
-                
-                # Den Druck in der "Erledigt"-Liste speichern
-                deducted = self.settings.get("deducted_cloud_jobs", [])
-                if job_id not in deducted:
-                    deducted.append(job_id)
-                    self.settings["deducted_cloud_jobs"] = deducted
-                    self.data_manager.save_settings(self.settings)
-                
-                # NEU: Wir rufen die übergebene Refresh-Funktion der Hauptliste auf!
-                if refresh_tree:
-                    try: 
-                        refresh_tree() 
-                    except Exception: 
-                        pass
-                
-                self.toggle_side_panel(force_close=True)
-                
-                anteil = total_deducted / total_weight if total_weight > 0 else 1.0
-                gesamt_kosten = mat_cost + (strom_kosten * anteil) + ((duration * wear_price) * anteil)
-                self.show_custom_toast("💰 Filament verrechnet", f"Verbrauch: {total_deducted:.1f}g\nGesamtkosten (Material + Strom + Verschleiß): {gesamt_kosten:.2f} €")
-            else:
-                from tkinter import messagebox
-                messagebox.showerror("Fehler", "Es wurden keine gültigen Gewichte eingetragen.", parent=self.root)
-
-        ttk.Button(content, text="✅ Jetzt Abziehen", style="Accent.TButton", command=confirm).pack(pady=(10, 15), fill="x")
-    
     def _process_cloud_history(self, history_data, dialog):
-        """Zeigt die Cloud-Historie mit Status-Tracking und Filter-Option an."""
-        if dialog: dialog.destroy()
-            
-        win = tk.Toplevel(self.root)
-        win.title("📋 Cloud Historie - Zuweisen oder Ignorieren")
-        win.geometry("1100x650") # Breiter für das Side-Panel
-        win.configure(bg=self.root.cget('bg'))
-        win.attributes('-topmost', True)
-        from core.utils import center_window
-        center_window(win, self.root)
-        
-        # --- NEU: Master Layout für internes Side-Panel (Pylance-Safe!) ---
-        master_frame = ttk.Frame(win)
-        master_frame.pack(fill="both", expand=True)
-        setattr(win, 'master_frame', master_frame)
-        
-        side_panel = ttk.Frame(master_frame, width=450, relief="solid", borderwidth=1)
-        side_panel.pack_propagate(False)
-        setattr(win, 'side_panel', side_panel)
-        
-        main_content = ttk.Frame(master_frame)
-        main_content.pack(side="left", fill="both", expand=True)
-        setattr(win, 'main_content', main_content)
-        
-        # --- Kopfzeile mit Titel und Filter ---
-        header = ttk.Frame(main_content)
-        header.pack(fill="x", padx=10, pady=10)
-        
-        ttk.Label(header, text="Letzte erfolgreiche Druckaufträge aus der Cloud:", font=("Segoe UI", 12, "bold")).pack(side="left")
-        
-        self.var_hide_completed = tk.BooleanVar(value=self.settings.get("hide_completed_cloud_jobs", False))
-        
-        def toggle_filter():
-            self.settings["hide_completed_cloud_jobs"] = self.var_hide_completed.get()
-            self.data_manager.save_settings(self.settings)
-            refresh_tree()
-
-        chk_hide = ttk.Checkbutton(header, text="Erledigte/Ignorierte ausblenden", variable=self.var_hide_completed, command=toggle_filter)
-        chk_hide.pack(side="right", padx=10)
-        
-        # --- Die Tabelle ---
-        columns = ("status", "printer", "name", "weight", "date")
-        tree = ttk.Treeview(main_content, columns=columns, show="headings", height=15)
-        tree.heading("status", text="Status")
-        tree.heading("printer", text="Drucker / Quelle")
-        tree.heading("name", text="Modell")
-        tree.heading("weight", text="Verbrauch")
-        tree.heading("date", text="Datum/Zeit")
-        
-        tree.column("status", width=110, anchor="center")
-        tree.column("printer", width=160, anchor="w")
-        tree.column("name", width=310)
-        tree.column("weight", width=80, anchor="e")
-        tree.column("date", width=140)
-        
-        tree.tag_configure("done", foreground="#28a745")
-        tree.tag_configure("ignored", foreground="#6c757d")
-        
-        self.current_cloud_jobs = {str(job.get('id', '')): job for job in history_data if 'id' in job}
-
-        def refresh_tree():
-            for i in tree.get_children(): tree.delete(i)
-            
-            deducted = self.settings.get("deducted_cloud_jobs", [])
-            ignored = self.settings.get("ignored_cloud_jobs", [])
-            hide = self.var_hide_completed.get()
-            
-            for job in history_data:
-                job_id = str(job.get('id', ''))
-                if not job_id: continue
-                
-                is_done = job_id in deducted
-                is_ignored = job_id in ignored
-                
-                if hide and (is_done or is_ignored): continue
-                
-                if is_done:
-                    stat, tags = "✅ Abgezogen", ("done",)
-                elif is_ignored:
-                    stat, tags = "🚫 Ignoriert", ("ignored",)
-                else:
-                    stat, tags = "Offen", ()
-                
-                _, _, _, _, _, prn_disp = self._resolve_cloud_job_source(job)
-                tree.insert("", "end", iid=job_id, values=(stat, prn_disp, job['name'], f"{job['weight']:.1f} g", job['date']), tags=tags)
-
-        btn_frame = ttk.Frame(main_content)
-        btn_frame.pack(fill="x", side="bottom", padx=10, pady=15)
-
-        def on_deduct_click(event=None):
-            sel = tree.selection()
-            if not sel: return
-            job_id = sel[0]
-            job = self.current_cloud_jobs[job_id]
-            self._ask_for_smart_deduction(job, win, tree, refresh_tree)
-
-        def on_ignore_toggle():
-            sel = tree.selection()
-            if not sel: return
-            job_id = sel[0]
-            ignored = self.settings.get("ignored_cloud_jobs", [])
-            if job_id in ignored: ignored.remove(job_id)
-            else:
-                ignored.append(job_id)
-                deducted = self.settings.get("deducted_cloud_jobs", [])
-                if job_id in deducted: deducted.remove(job_id)
-            self.settings["ignored_cloud_jobs"] = ignored
-            self.data_manager.save_settings(self.settings)
-            refresh_tree() 
-
-        tree.bind("<Double-1>", on_deduct_click)
-        ttk.Button(btn_frame, text="✅ Abziehen", style="Accent.TButton", command=on_deduct_click).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="🚫 Ignorieren", command=on_ignore_toggle).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="Schließen", command=win.destroy).pack(side="right", padx=5)
-        
-        tree.pack(fill="both", expand=True, padx=10, pady=(10, 0))
-        refresh_tree()
+        return _show_cloud_history_dialog_ui(self, history_data, login_dialog=dialog)
 
     def broadcast_mqtt(self):
-        # 1. Ist MQTT überhaupt aktiviert?
-        if not self.settings.get("mqtt_enable", False):
-            return
-            
-        host = self.settings.get("mqtt_host", "")
-        if not host: return
-        
-        # 2. Daten für Home Assistant sammeln und verpacken
-        from core.logic import calculate_net_weight
-        import json
-        import threading
-        import os
-        
-        total_spools = 0
-        total_net_weight = 0
-        low_spools = []
-        ams_data = {}
-        
-        for item in self.inventory:
-            if item.get('type') == 'VERBRAUCHT': continue
-            total_spools += 1
-            net = calculate_net_weight(item.get('weight_gross', '0'), item.get('spool_id', -1), self.spools, item.get('empty_weight'))
-            total_net_weight += net
-            
-            # Alarm für fast leere Spulen (< 100g)
-            if net > 0 and net < 100:
-                low_spools.append({
-                    "id": item['id'], 
-                    "name": f"{item.get('brand', '')} {item.get('color', '')}", 
-                    "net": int(net),
-                    "loc": f"{item.get('type', '')} {item.get('loc_id', '')}"
-                })
-            
-            # AMS Belegung auslesen
-            loc_type = str(item.get('type', ''))
-            if loc_type.startswith("AMS"):
-                slot = str(item.get('loc_id', ''))
-                # Formatiert z.B. "AMS 1" -> "AMS_1_Slot_3"
-                ams_key = f"{loc_type.replace(' ', '_')}_Slot_{slot}"
-                ams_data[ams_key] = {
-                    "id": item['id'],
-                    "name": f"{item.get('brand', '')} {item.get('color', '')}",
-                    "material": item.get('material', ''),
-                    "net": int(net)
-                }
-
-        payload = {
-            "total_spools": total_spools,
-            "total_weight_g": int(total_net_weight),
-            "low_spools": low_spools,
-            "low_spools_count": len(low_spools),
-            "ams": ams_data
-        }
-        
-        # --- NEU: OFFLINE BUFFER LOGIK ---
-        data_dir = getattr(self.data_manager, 'base_dir', '')
-        buffer_file = os.path.join(data_dir, "mqtt_buffer.json") if data_dir else "mqtt_buffer.json"
-        
-        # Wir speichern IMMER den aktuellsten Stand in den Puffer
-        try:
-            with open(buffer_file, "w") as f:
-                json.dump(payload, f)
-        except: pass
-
-        # Wenn der Retry-Thread schon läuft, müssen wir keinen neuen starten.
-        # Er schnappt sich beim nächsten Durchlauf automatisch die aktualisierte Datei!
-        if getattr(self, 'mqtt_retry_active', False):
-            return
-
-        # 3. Den Funker-Thread starten (damit die UI nicht hängt)
-        def send_task():
-            self.mqtt_retry_active = True
-            import paho.mqtt.publish as publish
-            import time
-            
-            port = int(self.settings.get("mqtt_port", "1883"))
-            user = self.settings.get("mqtt_user", "")
-            password = self.settings.get("mqtt_pass", "")
-            
-            auth = None
-            if user or password:
-                auth = {'username': user, 'password': password}
-                
-            # Die Endlos-Schleife für den Puffer
-            while True:
-                if not os.path.exists(buffer_file):
-                    break # Nichts mehr zu tun!
-                    
-                try:
-                    # Lade immer den FRISCHESTEN Stand aus der Datei
-                    with open(buffer_file, "r") as f:
-                        current_payload = json.load(f)
-                        
-                    publish.single(
-                        topic="vibespool/state",
-                        payload=json.dumps(current_payload),
-                        hostname=host,
-                        port=port, 
-                        auth=auth, # type: ignore
-                        retain=True, # WICHTIG: Home Assistant merkt sich den Wert!
-                        client_id="VibeSpool_App"
-                    )
-                    
-                    # Erfolgreich gesendet! Puffer löschen und Schleife beenden
-                    os.remove(buffer_file)
-                    break
-                    
-                except Exception as e:
-                    print(f"MQTT Broker nicht erreichbar. Neuer Versuch in 30 Sekunden... ({e})")
-                    time.sleep(30) # Warte 30 Sekunden im Hintergrund
-                    
-            self.mqtt_retry_active = False
-                
-        threading.Thread(target=send_task, daemon=True).start() 
+        return broadcast_home_assistant_mqtt(self) 
 if __name__ == "__main__":
     import socket
     import sys
@@ -5581,8 +4287,11 @@ if __name__ == "__main__":
         messagebox.showinfo("VibeSpool läuft bereits", "VibeSpool ist bereits im Hintergrund geöffnet!\n\nBitte schaue in deiner Taskleiste (unten rechts neben der Uhr) nach dem blauen VibeSpool-Icon.")
         sys.exit()
 
-    try: windll.shcore.SetProcessDpiAwareness(1)
-    except: pass
+    try:
+        if windll is not None:
+            windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
     
     root = tk.Tk()
     app = FilamentApp(root)

@@ -64,36 +64,50 @@ def test_ams_sorting_fixed_regardless_of_sort_column():
     assert app.inventory[2]["id"] == 30
     assert app.inventory[3]["id"] == 40
 
-def test_shelf_visualizer_zoom(monkeypatch):
+def test_shelf_visualizer_zoom(tk_root, monkeypatch):
     from filament_gui import ShelfVisualizer
-    import tkinter as tk
     from unittest.mock import patch
-    
-    try:
-        root = tk.Tk()
-        root.withdraw()
-    except tk.TclError:
-        pytest.skip("Tkinter/Tcl is not fully initialized or available in this environment")
-    
+
     app = MagicMock()
     app.settings = {"shelf_zoom": "Mittel"}
     app.inventory = []
     app.spools = []
-    
+
     with patch.object(ShelfVisualizer, 'redraw') as mock_redraw:
-        vis = ShelfVisualizer(root, [], app.settings, [], app)
-        
+        vis = ShelfVisualizer(tk_root, [], app.settings, [], app)
+
         # Test default value loaded
         assert vis.combo_zoom.get() == "Mittel"
-        
+
         # Change selection and call on_zoom_change
         vis.combo_zoom.set("Klein")
         vis.on_zoom_change()
-        
+
         # Settings should have updated
         assert app.settings["shelf_zoom"] == "Klein"
         # Redraw should have been triggered
         mock_redraw.assert_called()
-        
+
         vis.destroy()
-    root.destroy()
+
+
+def test_normalize_visible_columns_preserves_and_heals_split_shelves():
+    from filament_gui import FilamentApp
+
+    # 1. Enabling split converts "location" -> shelf_name, shelf_row, shelf_slot
+    cols = ["id", "brand", "location", "status"]
+    after_split = FilamentApp._normalize_visible_columns(cols, split=True)
+    assert after_split == ["id", "brand", "shelf_name", "shelf_row", "shelf_slot", "status"]
+
+    # 2. Restarting with split=True MUST preserve shelf_name, shelf_row, shelf_slot (regression test!)
+    after_restart = FilamentApp._normalize_visible_columns(after_split, split=True)
+    assert after_restart == ["id", "brand", "shelf_name", "shelf_row", "shelf_slot", "status"]
+
+    # 3. Auto-heal: if previous bug wiped all location/shelf columns, restore them before "status"
+    wiped = ["id", "brand", "weight", "status"]
+    healed = FilamentApp._normalize_visible_columns(wiped, split=True)
+    assert healed == ["id", "brand", "weight", "shelf_name", "shelf_row", "shelf_slot", "status"]
+
+    # 4. Disabling split collapses shelf columns back to a single "location"
+    collapsed = FilamentApp._normalize_visible_columns(after_restart, split=False)
+    assert collapsed == ["id", "brand", "location", "status"]

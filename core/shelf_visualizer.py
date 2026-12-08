@@ -5,6 +5,7 @@ from tkinter import ttk
 from core.utils import center_window, get_colors_from_text, create_color_icon
 from core.logic import parse_shelves_string, calculate_net_weight
 from core.constants import COLOR_ACCENT
+from core.drying import get_drying_status
 
 class ShelfVisualizer(tk.Toplevel):
     def __init__(self, parent, inventory, settings, spools, app_instance=None):
@@ -103,6 +104,12 @@ class ShelfVisualizer(tk.Toplevel):
         self.redraw()
 
     def redraw(self):
+        try:
+            saved_xview = self.canvas.xview()
+            saved_yview = self.canvas.yview()
+        except Exception:
+            saved_xview, saved_yview = (0.0, 1.0), (0.0, 1.0)
+
         for widget in self.frame.winfo_children():
             widget.destroy()
         for widget in self.fixed_ams_container.winfo_children():
@@ -264,7 +271,14 @@ class ShelfVisualizer(tk.Toplevel):
                 
                 self.draw_slot(row_frame, "➕\nAblegen", None, False, int(80 * m), int(70 * m), loc_name, "-")
 
-    def draw_slot(self, parent, label, item, is_ams, w=90, h=80, loc_type=None, loc_id=None):
+        try:
+            self.update_scrollregion()
+            self.canvas.xview_moveto(saved_xview[0])
+            self.canvas.yview_moveto(saved_yview[0])
+        except Exception:
+            pass
+
+    def _compute_slot_visuals(self, label, item, is_ams, w, h):
         bg_colors, fg_col, txt, tooltip = ["#D2B48C"] if not is_ams else ["#666666"], "#555" if not is_ams else "#CCC", f"{label}\nLEER", "Leer"
         if item:
             cols = get_colors_from_text(item.get('color', ''), self.settings.get('colors'))
@@ -281,9 +295,15 @@ class ShelfVisualizer(tk.Toplevel):
             mat_short = mat[:5] 
             txt = f"{label}\n{item['brand'][:10]}\n{mat_short} {sub_short}\n{net}g"
             tooltip = f"ID: {item['id']}\n{item['brand']} - {item.get('color', '')}\n{item.get('material', '')} | Rest: {net}g"
-            
+            dry_info = get_drying_status(item, custom_profiles=self.settings.get("drying_profiles"))
+            if dry_info["state"] in ("drying", "fresh", "due"):
+                tooltip += f"\n{dry_info['label']}"
         img = create_color_icon(bg_colors, (w, h), "black")
         self.image_cache.append(img)
+        return img, fg_col, txt, tooltip
+
+    def draw_slot(self, parent, label, item, is_ams, w=90, h=80, loc_type=None, loc_id=None):
+        img, fg_col, txt, tooltip = self._compute_slot_visuals(label, item, is_ams, w, h)
         font_style = getattr(self, 'current_font', ("Segoe UI", 8, "bold"))
         lbl = tk.Label(parent, image=img, text=txt, compound="center", fg=fg_col, font=font_style, borderwidth=1, relief="flat")
         lbl.pack(side="left", padx=2, fill="y")
@@ -292,8 +312,13 @@ class ShelfVisualizer(tk.Toplevel):
             self.widget_data[id(lbl)] = {
                 "loc_type": loc_type,
                 "loc_id": loc_id,
+                "label": label,
+                "is_ams": is_ams,
+                "w": w,
+                "h": h,
                 "item": item,
-                "img": img
+                "img": img,
+                "tooltip": tooltip
             }
             lbl.config(cursor="hand2")
             
@@ -305,8 +330,24 @@ class ShelfVisualizer(tk.Toplevel):
                 lbl.bind("<Button-3>", lambda event, i=item: self.show_context_menu(event, i))
                 lbl.bind("<Double-Button-1>", lambda event, i=item: self.edit_filament(i))
             
-        lbl.bind("<Enter>", lambda e: self.show_tip(e, tooltip), add="+")
+        lbl.bind("<Enter>", lambda e, w_id=id(lbl), default_t=tooltip: self.show_tip(e, self.widget_data.get(w_id, {}).get("tooltip", default_t)), add="+")
         lbl.bind("<Leave>", self.hide_tip, add="+")
+
+    def update_slot_widget(self, lbl, new_item):
+        data = self.widget_data.get(id(lbl))
+        if not data or not lbl.winfo_exists():
+            return False
+        img, fg_col, txt, tooltip = self._compute_slot_visuals(data["label"], new_item, data["is_ams"], data["w"], data["h"])
+        data["item"] = new_item
+        data["img"] = img
+        data["tooltip"] = tooltip
+        lbl.config(image=img, text=txt, fg=fg_col)
+        lbl.unbind("<Button-3>")
+        lbl.unbind("<Double-Button-1>")
+        if new_item:
+            lbl.bind("<Button-3>", lambda event, i=new_item: self.show_context_menu(event, i))
+            lbl.bind("<Double-Button-1>", lambda event, i=new_item: self.edit_filament(i))
+        return True
 
     def edit_filament(self, item):
         if not self.app or not item:
@@ -419,18 +460,28 @@ class ShelfVisualizer(tk.Toplevel):
             source_item = source_data["item"]
             target_item = target_data["item"]
             
+            app_inst = getattr(self, 'app', None)
+            if app_inst and hasattr(app_inst, '_push_undo_snapshot'):
+                app_inst._push_undo_snapshot(f"Drag & Drop #{source_item.get('id')}")
+
             source_item['type'] = t_type
             source_item['loc_id'] = t_id
             if target_item:
                 target_item['type'] = s_type
                 target_item['loc_id'] = s_id
                 
-            app_inst = getattr(self, 'app', None)
-            if app_inst:
-                app_inst.data_manager.save_inventory(app_inst.inventory)
-                app_inst.refresh_table()
-                
-            self.redraw()
+            can_partial_update = (s_id != "-" and t_id != "-")
+            if can_partial_update:
+                self.update_slot_widget(self.drag_source, target_item)
+                self.update_slot_widget(target_widget, source_item)
+                if app_inst:
+                    app_inst.data_manager.save_inventory(app_inst.inventory)
+                    app_inst.refresh_table(skip_visualizer=True)
+            else:
+                if app_inst:
+                    app_inst.data_manager.save_inventory(app_inst.inventory)
+                    app_inst.refresh_table(skip_visualizer=True)
+                self.redraw()
             
         self.drag_source = None
 
@@ -471,11 +522,20 @@ class ShelfVisualizer(tk.Toplevel):
             
             menu = tk.Menu(self, tearoff=0)
             menu.add_command(label="✏️ Filament bearbeiten", command=lambda: self.edit_filament(item))
+            menu.add_command(label="⚖️ Schnell-Wiegen (Brutto-Gewicht)", command=self.app.quick_weigh_spool)
             menu.add_separator()
             menu.add_command(label="🛒 Im Shop öffnen", command=self.app.quick_open_shop)
             menu.add_command(label="📜 Spulen-Logbuch öffnen", command=lambda: self.app.show_spool_history(spool_id=spool_id_str))
             menu.add_separator()
-            menu.add_command(label="🔄 Quick-Swap (verschieben/tauschen)", command=self.app.quick_swap_dialog)
+            menu.add_command(label="🔄 Quick-Swap (AMS / Trockner)", command=self.app.quick_swap_dialog)
+            custom_locs = [x.strip() for x in self.settings.get("custom_locs", "").split(",") if x.strip()]
+            for c_loc in custom_locs:
+                menu.add_command(
+                    label=f"🔥 In '{c_loc}' legen (Direkt-Tausch)",
+                    command=lambda loc=c_loc: self.app.quick_move_to_custom_loc(loc),
+                )
+            menu.add_command(label="⏱️ Trockner-Timer starten", command=self.app.quick_start_drying_timer)
+            menu.add_command(label="☀️ Als getrocknet markieren (Heute)", command=self.app.quick_mark_dried)
             menu.add_command(label="🐑 Spule klonen", command=self.app.clone_filament)
             menu.add_separator()
             menu.add_command(label="📦 Ins Lager verschieben", command=self.app.send_to_storage)

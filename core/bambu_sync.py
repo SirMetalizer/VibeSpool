@@ -1,10 +1,13 @@
 # core/bambu_sync.py
 import json
+import logging
 import ssl
 import time
 import threading
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
+
+logger = logging.getLogger("vibespool.bambu_sync")
 
 class BambuScanner:
     def __init__(self, ip_address, access_code, serial_number):
@@ -36,8 +39,8 @@ class BambuScanner:
                             all_trays.append(tray)
                     self.ams_data = all_trays
                     self.client.disconnect()
-        except:
-            pass
+        except Exception as e:
+            logger.debug("Fehler beim Parsen einer Bambu-AMS-Nachricht: %s", e)
 
     def fetch_ams_inventory(self, timeout=10):
         self.client.username_pw_set("bblp", self.access_code)
@@ -57,7 +60,8 @@ class BambuScanner:
             if self.ams_data:
                 return self.parse_trays(self.ams_data)
             return None
-        except:
+        except Exception as e:
+            logger.warning("Bambu AMS-Scan fehlgeschlagen (%s): %s", self.ip, e)
             return None
 
     def parse_trays(self, trays):
@@ -131,7 +135,7 @@ class BambuBackgroundMonitor:
                         
                 self.last_gcode_state = new_state
         except Exception as e:
-            pass
+            logger.debug("Fehler in BambuBackgroundMonitor._on_message: %s", e)
 
     def start(self):
         if self.is_running: return
@@ -146,7 +150,9 @@ class BambuBackgroundMonitor:
             try:
                 self.client.connect(self.ip, 8883, 60)
                 self.client.loop_forever()
-            except: self.is_running = False
+            except Exception as e:
+                logger.warning("BambuBackgroundMonitor Verbindung fehlgeschlagen (%s): %s", self.ip, e)
+                self.is_running = False
         threading.Thread(target=run_loop, daemon=True).start()
 
     def stop(self):

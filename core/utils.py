@@ -1,29 +1,17 @@
 import json
+import logging
 import os
 import re
+import tempfile
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageTk, ImageDraw
+from core.colors import COLOR_MODIFIERS, FALLBACK_COLOR_MAP, NAME_TO_HEX
 
-COLOR_MAP = {
-    "rot": "#FF0000", "red": "#FF0000", "maroon": "#800000", 
-    "blau": "#0000FF", "blue": "#0000FF", "navy": "#000080", "light blue": "#ADD8E6",
-    "grün": "#008000", "green": "#008000", "dark green": "#006400", "olive": "#808000", "mint": "#98FF98", "jade": "#00A86B",
-    "gelb": "#FFD700", "yellow": "#FFD700", 
-    "orange": "#FFA500", "terracotta": "#E2725B", 
-    "lila": "#800080", "purple": "#800080", "plum": "#8E4585", "pflaume": "#8E4585", "lavendel": "#E6E6FA", "lavender": "#E6E6FA",
-    "pink": "#FFC0CB", "rosa": "#FFC0CB", "rose": "#FF007F", "magenta": "#FF00FF", 
-    "schwarz": "#000000", "black": "#000000", 
-    "weiß": "#F0F0F0", "white": "#F0F0F0", 
-    "grau": "#808080", "grey": "#808080", "gray": "#808080", "ash": "#B2BEB5", 
-    "silber": "#C0C0C0", "silver": "#C0C0C0", 
-    "braun": "#A52A2A", "brown": "#A52A2A", "beige": "#F5F5DC", "wood": "#D2B48C", "holz": "#D2B48C",
-    "gold": "#DAA520", "bronze": "#CD7F32", "kupfer": "#B87333", "copper": "#B87333", 
-    "cyan": "#00FFFF", "türkis": "#40E0D0", "turquoise": "#40E0D0", 
-    "rainbow": "RAINBOW", "regenbogen": "RAINBOW",
-    "transparent": "#E8F4F8", "translucent": "#E8F4F8", "clear": "#E8F4F8",
-    "marmor": "#E0E0E0", "marble": "#E0E0E0", "glow": "#CCFF00"
-}
+logger = logging.getLogger("vibespool.utils")
+
+# Abwärtskompatibler Alias auf die zentrale Farb-Tabelle in core/colors.py
+COLOR_MAP = NAME_TO_HEX
 
 def load_json(filename, default):
     if not os.path.exists(filename): return default
@@ -33,14 +21,39 @@ def load_json(filename, default):
             if isinstance(default, dict) and isinstance(data, dict):
                 merged = default.copy(); merged.update(data); return merged
             return data
-    except: return default
+    except Exception as e:
+        logger.warning("Konnte JSON-Datei '%s' nicht laden: %s", filename, e)
+        return default
 
 def save_json(filename, data):
+    tmp_path = None
     try:
-        with open(filename, "w", encoding="utf-8") as f: json.dump(data, f, indent=4)
-    except Exception as e: print(e)
-
-import re
+        abs_path = os.path.abspath(filename)
+        parent_dir = os.path.dirname(abs_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        base_name = os.path.basename(abs_path)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir or ".",
+            prefix=f".{base_name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(data, f, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
+    except Exception as e:
+        logger.error("Fehler beim atomaren Speichern von '%s': %s", filename, e)
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 def get_colors_from_text(text, custom_presets=None):
     if not text:
@@ -57,14 +70,14 @@ def get_colors_from_text(text, custom_presets=None):
         try:
             r, g, b = hex_to_rgb(hex_val)
             return rgb_to_hex((r * 0.6, g * 0.6, b * 0.6))
-        except:
+        except Exception:
             return hex_val
 
     def make_lighter(hex_val):
         try:
             r, g, b = hex_to_rgb(hex_val)
             return rgb_to_hex((r * 0.6 + 255 * 0.4, g * 0.6 + 255 * 0.4, b * 0.6 + 255 * 0.4))
-        except:
+        except Exception:
             return hex_val
 
     def make_jade(hex_val):
@@ -72,7 +85,7 @@ def get_colors_from_text(text, custom_presets=None):
             r, g, b = hex_to_rgb(hex_val)
             jr, jg, jb = hex_to_rgb("#00A86B")
             return rgb_to_hex((r * 0.8 + jr * 0.2, g * 0.8 + jg * 0.2, b * 0.8 + jb * 0.2))
-        except:
+        except Exception:
             return hex_val
 
     def make_neon(hex_val):
@@ -83,61 +96,11 @@ def get_colors_from_text(text, custom_presets=None):
                 return "#39FF14"
             scale = 255.0 / mx
             return rgb_to_hex((r * scale, g * scale, b * scale))
-        except:
+        except Exception:
             return hex_val
 
-    # 🌍 STUFE 1: Echte, kräftige Farben
-    color_map = {
-        # Schwarz, Grau & Silber
-        "black": "#000000", "schwarz": "#000000", "grey": "#808080", "gray": "#808080", 
-        "grau": "#808080", "silver": "#C0C0C0", "silber": "#C0C0C0", "anthrazit": "#333333",
-        "dark": "#222222", "dunkel": "#222222", "ash": "#B2BEB5", "asche": "#B2BEB5",
-        "graphit": "#41424C", "graphite": "#41424C", "slate": "#708090", "schiefer": "#708090",
-        
-        # Modifiers standalone fallbacks
-        "hell": "#E0E0E0", "light": "#E0E0E0", "pale": "#E0E0E0", "blass": "#E0E0E0", "soft": "#E0E0E0",
-        "deep": "#222222", "tief": "#222222",
-        
-        # Weiß, Natur & Beige
-        "white": "#FFFFFF", "weiß": "#FFFFFF", "weiss": "#FFFFFF", "natural": "#F5F5DC", 
-        "natur": "#F5F5DC", "beige": "#F5F5DC", "ivory": "#FFFFF0", "elfenbein": "#FFFFF0",
-        "cream": "#FFFDD0", "creme": "#FFFDD0", "bone": "#E3DAC9", "knochen": "#E3DAC9",
-        "sand": "#C2B280", "pearl": "#EAE0C8", "perle": "#EAE0C8",
-        
-        # Rot, Rosa & Pink
-        "red": "#FF0000", "rot": "#FF0000", "pink": "#FFC0CB", "rosa": "#FFC0CB", "rose": "#FFC0CB",
-        "magenta": "#FF00FF", "maroon": "#800000", "weinrot": "#800000", "bordeaux": "#800000",
-        "crimson": "#DC143C", "karmesin": "#DC143C", "ruby": "#E0115F", "rubin": "#E0115F",
-        "salmon": "#FA8072", "lachs": "#FA8072", "coral": "#FF7F50", "koralle": "#FF7F50",
-        "peach": "#FFE5B4", "pfirsich": "#FFE5B4", "plum": "#8E4585", "pflaume": "#8E4585",
-        
-        # Gelb, Orange & Braun
-        "yellow": "#FFFF00", "gelb": "#FFFF00", "dunkelgelb": "#CC9900", "darkyellow": "#CC9900", "orange": "#FFA500", "gold": "#FFD700",
-        "terracotta": "#E2725B", "terrakotta": "#E2725B", "mustard": "#FFDB58", "senf": "#FFDB58",
-        "lemon": "#FFF700", "zitrone": "#FFF700", "brown": "#A52A2A", "braun": "#A52A2A", 
-        "copper": "#B87333", "kupfer": "#B87333", "bronze": "#CD7F32", "chocolate": "#7B3F00", 
-        "schoko": "#7B3F00", "wood": "#8B5A2B", "holz": "#8B5A2B", "caramel": "#FFD59A", 
-        "karamell": "#FFD59A", "amber": "#FFBF00", "bernstein": "#FFBF00", "rust": "#B7410E", 
-        "rost": "#B7410E",
-        
-        # Blau & Türkis
-        "blue": "#0000FF", "blau": "#0000FF", "navy": "#000080", "marine": "#000080",
-        "cyan": "#00FFFF", "turquoise": "#40E0D0", "türkis": "#40E0D0", "tuerkis": "#40E0D0", 
-        "teal": "#008080", "sky": "#87CEEB", "himmel": "#87CEEB", "azure": "#007FFF", 
-        "azur": "#007FFF", "sapphire": "#0F52BA", "saphir": "#0F52BA", "cobalt": "#0047AB", 
-        "kobalt": "#0047AB",
-        
-        # Grün
-        "green": "#008000", "grün": "#008000", "gruen": "#008000", "mint": "#98FF98", 
-        "minze": "#98FF98", "olive": "#808000", "oliv": "#808000", "lime": "#00FF00", 
-        "limette": "#00FF00", "forest": "#228B22", "wald": "#228B22", "jade": "#00A86B", 
-        "emerald": "#50C878", "smaragd": "#50C878", "neon": "#39FF14",
-        
-        # Lila
-        "purple": "#800080", "lila": "#800080", "violet": "#EE82EE", "violett": "#EE82EE",
-        "lavender": "#E6E6FA", "lavendel": "#E6E6FA", "lilac": "#C8A2C8", "flieder": "#C8A2C8",
-        "amethyst": "#9966CC", "aubergine": "#3D0C02",
-    }
+    # Zentrale Farb-Tabelle aus core/colors.py kopieren (für optionale Custom-Presets)
+    color_map = NAME_TO_HEX.copy()
     
     # Custom presets einlesen, falls vorhanden
     if custom_presets:
@@ -148,33 +111,12 @@ def get_colors_from_text(text, custom_presets=None):
                 name_part = re.sub(r'\s*\(?#[0-9a-fA-F]{6}\)?', '', preset).strip().lower()
                 if name_part:
                     color_map[name_part] = hex_code
-    
-    # Fallback-Farben
-    fallback_map = {
-        "clear": "#E0E0E0", "klar": "#E0E0E0", "transparent": "#E0E0E0", "translucent": "#E0E0E0", 
-        "glow": "#CCFFCC", "leucht": "#CCFFCC", "glass": "#E0E0E0", "glas": "#E0E0E0",
-        "milky": "#F8F8FF", "milchig": "#F8F8FF", "frost": "#E0E0E0", "eis": "#E0E0E0",
-        "marble": "#EAEAEA", "marmor": "#EAEAEA", "silk": "#F5F5F5", "seide": "#F5F5F5"
-    }
 
     # Combined map for unified color parsing
     unified_map = color_map.copy()
-    unified_map.update(fallback_map)
+    unified_map.update(FALLBACK_COLOR_MAP)
 
-    # Modifiers dictionary
-    modifiers = {
-        "dunkel": "dark", "dark": "dark", "deep": "dark", "tief": "dark",
-        "hell": "light", "light": "light", "pale": "light", "blass": "light", "soft": "light",
-        "jade": "jade",
-        "neon": "neon",
-        
-        # Finish/Texture modifiers (do not cause color splitting)
-        "silk": "finish", "seide": "finish", "seiden": "finish",
-        "clear": "finish", "klar": "finish", "transparent": "finish", "translucent": "finish",
-        "glow": "finish", "leucht": "finish", "glass": "finish", "glas": "finish",
-        "milky": "finish", "milchig": "finish", "frost": "finish", "eis": "finish",
-        "marble": "finish", "marmor": "finish"
-    }
+    modifiers = COLOR_MODIFIERS
 
     result_colors = []
     
@@ -254,15 +196,23 @@ def get_colors_from_text(text, custom_presets=None):
 _ICON_CACHE = {}
 _ICON_CACHE_ROOT = None
 
+def _clear_icon_cache_safely():
+    for photo in list(_ICON_CACHE.values()):
+        try:
+            setattr(photo, "_PhotoImage__photo", None)
+        except Exception:
+            pass
+    _ICON_CACHE.clear()
+
 def create_color_icon(hex_list, size=(24, 24), outline_color="#CCCCCC"):
     global _ICON_CACHE_ROOT
     current_root = getattr(tk, "_default_root", None)
     if current_root is not _ICON_CACHE_ROOT:
-        _ICON_CACHE.clear()
+        _clear_icon_cache_safely()
         _ICON_CACHE_ROOT = current_root
 
     cache_key = (tuple(hex_list) if hex_list else (), tuple(size), str(outline_color))
-    if cache_key in _ICON_CACHE:
+    if current_root is not None and cache_key in _ICON_CACHE:
         return _ICON_CACHE[cache_key]
 
     if not hex_list:
@@ -315,18 +265,58 @@ class ScrollableFrame(ttk.Frame):
         
         self.canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        
-        self.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        self._wheel_bound = False
+        self.bind("<Enter>", self._bind_mousewheel)
+        self.bind("<Leave>", self._unbind_mousewheel)
+        self.bind("<Destroy>", self._unbind_mousewheel)
 
     def _on_canvas_configure(self, event):
         # Passt die Breite des inneren Frames dynamisch ans Fenster an
         self.canvas.itemconfig(self.canvas_window, width=event.width)
 
+    def _bind_mousewheel(self, event=None):
+        if self._wheel_bound:
+            return
+        try:
+            top = self.winfo_toplevel()
+            top.bind("<MouseWheel>", self._on_mousewheel)
+            top.bind("<Button-4>", self._on_mousewheel_linux)
+            top.bind("<Button-5>", self._on_mousewheel_linux)
+            self._wheel_bound = True
+        except Exception:
+            pass
+
+    def _unbind_mousewheel(self, event=None):
+        if not self._wheel_bound:
+            return
+        self._wheel_bound = False
+        try:
+            top = self.winfo_toplevel()
+            top.unbind("<MouseWheel>")
+            top.unbind("<Button-4>")
+            top.unbind("<Button-5>")
+        except Exception:
+            pass
+
     def _on_mousewheel(self, event):
         try:
             # Prüfen, ob das Element überhaupt noch existiert, bevor wir scrollen!
             if self.canvas.winfo_exists():
-                self.canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+                delta = event.delta
+                if abs(delta) >= 120:
+                    units = int(-1 * (delta / 120))
+                else:
+                    units = -1 if delta > 0 else 1
+                self.canvas.yview_scroll(units, "units")
+        except Exception:
+            pass
+
+    def _on_mousewheel_linux(self, event):
+        try:
+            if self.canvas.winfo_exists():
+                units = -1 if event.num == 4 else 1
+                self.canvas.yview_scroll(units, "units")
         except Exception:
             pass
 

@@ -204,3 +204,31 @@ def test_scrollable_frame_does_not_bind_all_mousewheel(tk_root):
         assert win.bind("<MouseWheel>") == ""
     finally:
         win.destroy()
+
+
+def test_isolate_pyinstaller_environment_strips_foreign_mei_paths(monkeypatch, tmp_path):
+    import sys
+    import filament_gui
+
+    own_mei = str(tmp_path / "_MEI99999")
+    old_mei = str(tmp_path / "_MEI11111")
+    normal_dir = str(tmp_path / "System32")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", own_mei, raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join([old_mei, own_mei, normal_dir]))
+    orig_sys_path = list(sys.path)
+    monkeypatch.setattr(sys, "path", [old_mei, own_mei, normal_dir])
+
+    try:
+        filament_gui._isolate_pyinstaller_environment()
+        path_entries = os.environ["PATH"].split(os.pathsep)
+        assert own_mei in path_entries
+        assert normal_dir in path_entries
+        assert old_mei not in path_entries
+
+        assert own_mei in sys.path
+        assert normal_dir in sys.path
+        assert old_mei not in sys.path
+    finally:
+        sys.path[:] = orig_sys_path

@@ -1,6 +1,40 @@
+import os
+import sys
+
+
+def _isolate_pyinstaller_environment():
+    """Bereinigt fremde _MEI-Pfade (z. B. aus älteren Auto-Updaters) BEVOR C-Extensions wie PIL._imaging geladen werden."""
+    if not (getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")):
+        return
+    own_mei = os.path.normcase(os.path.abspath(sys._MEIPASS))
+
+    if "PATH" in os.environ:
+        clean_parts = []
+        for p in os.environ["PATH"].split(os.pathsep):
+            if not p:
+                continue
+            if "_MEI" in p.upper() and os.path.normcase(os.path.abspath(p)) != own_mei:
+                continue
+            clean_parts.append(p)
+        os.environ["PATH"] = os.pathsep.join(clean_parts)
+
+    sys.path[:] = [
+        p for p in sys.path
+        if ("_MEI" not in str(p).upper()) or os.path.normcase(os.path.abspath(p)) == own_mei
+    ]
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(sys._MEIPASS)
+        except Exception:
+            pass
+
+
+_isolate_pyinstaller_environment()
+
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog, colorchooser
-import os
 import json
 import zipfile
 import webbrowser 

@@ -101,7 +101,7 @@ def start_auto_update(app, latest_version):
 
             if is_installer:
                 batch_content = f"""@echo off
-setlocal
+setlocal enabledelayedexpansion
 set "_MEIPASS2="
 set "_MEIPASS="
 set "PYI_CHILD_SUBPROCESS="
@@ -110,22 +110,32 @@ set "TK_LIBRARY="
 set "PYTHONPATH="
 set "PYTHONHOME="
 cd /d "{exe_dir}"
-timeout /t 2 /nobreak >nul
-:loop
-taskkill /f /im "{running_exe_name}" >nul 2>&1
+set /a tries=0
+:wait_exit
 timeout /t 1 /nobreak >nul
+tasklist /FI "IMAGENAME eq {running_exe_name}" 2>nul | find /I "{running_exe_name}" >nul
+if not errorlevel 1 (
+    set /a tries+=1
+    if !tries! LSS 5 goto wait_exit
+    taskkill /f /im "{running_exe_name}" >nul 2>&1
+    timeout /t 1 /nobreak >nul
+)
+:del_loop
 if exist "{running_exe_name}" (
     del "{running_exe_name}" >nul 2>&1
-    if exist "{running_exe_name}" goto loop
+    if exist "{running_exe_name}" (
+        timeout /t 1 /nobreak >nul
+        goto del_loop
+    )
 )
 start /wait "" /D "{exe_dir}" "VibeSpool_new.exe" /SILENT /DIR="{exe_dir}" /SP- /NOICONS
 del "VibeSpool_new.exe" >nul 2>&1
-start "" /D "{exe_dir}" "{running_exe_name}"
+explorer.exe "{exe_dir}\\{running_exe_name}"
 del "%~f0"
 """
             else:
                 batch_content = f"""@echo off
-setlocal
+setlocal enabledelayedexpansion
 set "_MEIPASS2="
 set "_MEIPASS="
 set "PYI_CHILD_SUBPROCESS="
@@ -134,16 +144,26 @@ set "TK_LIBRARY="
 set "PYTHONPATH="
 set "PYTHONHOME="
 cd /d "{exe_dir}"
-timeout /t 2 /nobreak >nul
-:loop
-taskkill /f /im "{running_exe_name}" >nul 2>&1
+set /a tries=0
+:wait_exit
 timeout /t 1 /nobreak >nul
+tasklist /FI "IMAGENAME eq {running_exe_name}" 2>nul | find /I "{running_exe_name}" >nul
+if not errorlevel 1 (
+    set /a tries+=1
+    if !tries! LSS 5 goto wait_exit
+    taskkill /f /im "{running_exe_name}" >nul 2>&1
+    timeout /t 1 /nobreak >nul
+)
+:del_loop
 if exist "{running_exe_name}" (
     del "{running_exe_name}" >nul 2>&1
-    if exist "{running_exe_name}" goto loop
+    if exist "{running_exe_name}" (
+        timeout /t 1 /nobreak >nul
+        goto del_loop
+    )
 )
 ren "VibeSpool_new.exe" "{running_exe_name}"
-start "" /D "{exe_dir}" "{running_exe_name}"
+explorer.exe "{exe_dir}\\{running_exe_name}"
 del "%~f0"
 """
             with open(batch_path, "w", encoding="utf-8") as bf:

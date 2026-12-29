@@ -1,6 +1,6 @@
 # core/constants.py
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 GITHUB_REPO = "SirMetalizer/VibeSpool"
 
 DEFAULT_SETTINGS = {
@@ -31,11 +31,14 @@ DEFAULT_SETTINGS = {
     "subtypes": ["Standard", "Matte", "Silk", "High Speed", "Dual Color", "Tri Color", "Glow in Dark", "Transparent", "Translucent", "Marmor", "Holz", "Glitzer/Sparkle"],
     "colors": ["Black", "White", "Grey", "Silver", "Ash Gray", "Red", "Maroon Red", "Blue", "Light Blue", "Navy", "Green", "Dark Green", "Mint", "Olive", "Yellow", "Orange", "Terracotta", "Purple", "Plum", "Lavender", "Pink", "Magenta", "Brown", "Beige", "Turquoise", "Cyan", "Gold", "Copper", "Bronze", "Rainbow", "Marble", "Wood"],
     "brands": ["Bambu", "eSun", "Geeetech", "Sunlu", "Polymaker", "Prusa", "Eryone"],
-    "visible_columns": ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "status"],
+    "visible_columns": ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "purchase_date", "status"],
     "use_projects": False,
     "label_width_mm": 80,
     "label_height_mm": 40,
-    "drying_profiles": {}
+    "drying_profiles": {},
+    "printer_purchase_price": 0.0,
+    "printer_lifespan_hours": 0.0,
+    "depreciation_per_hour": 0.0
 }
 
 MATERIALS = ["PLA", "PLA+", "PETG", "ABS", "ASA", "TPU", "PC", "PA-CF", "PVA", "Sonstiges"]

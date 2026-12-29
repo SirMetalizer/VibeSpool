@@ -64,6 +64,7 @@ def open_pdf_export_dialog(app):
         ("net_weight", "Netto-Restgew. (g/%)"),
         ("gross_weight", "Brutto-Gesamtgew."),
         ("capacity", "Original-Kapazität"),
+        ("purchase_date", "Kaufdatum"),
         ("status", "Status (Aktiv/kaufen)"),
     ]
 
@@ -205,6 +206,7 @@ def generate_inventory_pdf(app, items, selected_cols, orientation="landscape"):
             "net_weight": 1.2,
             "gross_weight": 1.2,
             "capacity": 1.0,
+            "purchase_date": 1.1,
             "status": 1.0,
         }
         col_titles = {
@@ -217,6 +219,7 @@ def generate_inventory_pdf(app, items, selected_cols, orientation="landscape"):
             "net_weight": "Netto-Rest",
             "gross_weight": "Brutto-Gew.",
             "capacity": "Kapazität",
+            "purchase_date": "Kaufdatum",
             "status": "Status",
         }
         col_align = {
@@ -229,6 +232,7 @@ def generate_inventory_pdf(app, items, selected_cols, orientation="landscape"):
             "net_weight": "right",
             "gross_weight": "right",
             "capacity": "right",
+            "purchase_date": "center",
             "status": "center",
         }
 
@@ -372,6 +376,8 @@ def generate_inventory_pdf(app, items, selected_cols, orientation="landscape"):
                         val = f"{float(item.get('capacity', 1000)):.0f}g"
                     except (ValueError, TypeError):
                         val = "-"
+                elif col_id == "purchase_date":
+                    val = str(item.get("purchase_date", "") or "-")
                 elif col_id == "status":
                     val = "VERBRAUCHT" if item.get("type") == "VERBRAUCHT" else "KAUFEN" if item.get("reorder") else "Aktiv"
 

@@ -65,20 +65,18 @@ class ManualPrintDialog(tk.Toplevel):
                 
                 mat_cost = weight * (price / cap) if cap > 0 else 0.0
                 
-                # Stromkosten
-                kwh_price = float(self.settings.get("kwh_price", 0.30))
-                watts = int(self.settings.get("printer_watts", 150))
-                elec_cost = hours * (watts / 1000.0) * kwh_price
-                
-                # NEU: Maschinenverschleiß
-                wear_price = float(self.settings.get("wear_per_hour", 0.20))
-                wear_cost = hours * wear_price
+                # Stromkosten, Verschleiß & optionale Abschreibung
+                from core.print_queue import resolve_printer_cost_rates
+                rates = resolve_printer_cost_rates(self.settings)
+                elec_cost = hours * (rates["watts"] / 1000.0) * rates["kwh_price"]
+                wear_cost = hours * rates["wear_per_hour"]
+                dep_cost = hours * rates["depreciation_per_hour"]
                 
                 # ECHTE Gesamtkosten
-                total_cost = mat_cost + elec_cost + wear_cost
+                total_cost = mat_cost + elec_cost + wear_cost + dep_cost
                 
                 # NEU: Optionale Gewinnmarge (Wird im Dialog angezeigt, aber die reinen Kosten gehen ins Logbuch!)
-                margin_percent = int(self.settings.get("profit_margin", 0))
+                margin_percent = rates["profit_margin"]
                 sell_price = total_cost * (1 + (margin_percent / 100.0))
                 
                 # Wenn Marge aktiv ist, zeigen wir dem User an, was er verlangen sollte!
@@ -87,6 +85,8 @@ class ManualPrintDialog(tk.Toplevel):
                     msg += f"Material: {mat_cost:.2f} €\n"
                     msg += f"Strom: {elec_cost:.2f} €\n"
                     msg += f"Verschleiß: {wear_cost:.2f} €\n"
+                    if dep_cost > 0:
+                        msg += f"Abschreibung: {dep_cost:.2f} €\n"
                     msg += f"------------------------\n"
                     msg += f"Echte Kosten: {total_cost:.2f} €\n\n"
                     msg += f"Empfohlener Verkaufspreis (+{margin_percent}%): {sell_price:.2f} €"

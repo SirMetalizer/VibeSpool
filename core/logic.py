@@ -15,7 +15,10 @@ def calculate_net_weight(gross, spool_id, spools, custom_empty=None):
         # 1. Prio: Individuelles Einweg-Leergewicht
         if custom_empty is not None and str(custom_empty).strip() != "":
             return max(0, int(g - float(str(custom_empty).replace(',', '.'))))
-        # 2. Prio: Datenbank der Leerspulen
+        # 2. Prio: Datenbank der Leerspulen (O(1)-Fast-Path für Dict-Lookup + Listen-Kompatibilität)
+        if isinstance(spools, dict):
+            spool_w = spools.get(str(spool_id), spools.get(spool_id, 0))
+            return max(0, int(g - (spool_w or 0)))
         s = next((s for s in spools if str(s['id']) == str(spool_id)), None)
         return max(0, int(g - (s['weight'] if s else 0)))
     except (ValueError, TypeError):

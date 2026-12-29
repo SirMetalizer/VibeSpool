@@ -36,24 +36,16 @@ _isolate_pyinstaller_environment()
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog, colorchooser
 import json
-import zipfile
-import webbrowser 
-import urllib.request
-import http.server
-import socketserver
-import socket 
+import webbrowser
+import socket
 import threading
-import pystray      
-import re            
-import csv
-from core.bambu_cloud import BambuCloudAPI
+import re
 try:
     from ctypes import windll
 except ImportError:
     windll = None
 from PIL import Image, ImageTk, ImageDraw
 from datetime import datetime, timedelta
-import qrcode 
 
 # --- MODULE IMPORT ---
 from core.utils import load_json, save_json, get_colors_from_text, create_color_icon, center_window, CollapsibleFrame
@@ -171,8 +163,14 @@ class FilamentApp:
         self.style.theme_use("clam")
         self.style.configure("Treeview", rowheight=26)
 
-        self.var_price, self.var_capacity, self.var_gross = tk.StringVar(value=""), tk.StringVar(value="1000"), tk.StringVar(value="")        
-        for v in [self.var_price, self.var_capacity, self.var_gross]: v.trace_add("write", lambda n, i, m: self.update_net_weight_display())
+        self._gross_manually_edited = False
+        self._auto_gross_guard = False
+        self._template_map = {}
+
+        self.var_price, self.var_capacity, self.var_gross = tk.StringVar(value=""), tk.StringVar(value="1000"), tk.StringVar(value="")
+        self.var_price.trace_add("write", lambda n, i, m: self.update_net_weight_display())
+        self.var_gross.trace_add("write", lambda n, i, m: self.update_net_weight_display())
+        self.var_capacity.trace_add("write", self._on_capacity_or_empty_changed)
         self.undo_stack = []
         self._search_debounce_id = None
 
@@ -325,6 +323,16 @@ class FilamentApp:
         tab_erp = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(tab_basis, text="Basis & Lager")
         self.notebook.add(tab_erp, text="Kaufmännisch")
+
+        # --- NEU: Schnell-Vorlage aus bestehendem Bestand ---
+        frm_tpl = ttk.Frame(tab_basis)
+        frm_tpl.pack(fill="x", pady=(0, 6))
+        ttk.Label(frm_tpl, text="⚡ Vorlage:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 5))
+        self.combo_template = ttk.Combobox(frm_tpl, state="readonly", font=("Segoe UI", 9))
+        self.combo_template.pack(side="left", fill="x", expand=True)
+        self.combo_template.bind("<<ComboboxSelected>>", self.apply_quick_template)
+        self.combo_template.bind("<Enter>", lambda e: self.show_tip(e, "Marke, Material, Spule, Kapazität, Preis & Temps aus vorhandener Spule übernehmen"))
+        self.combo_template.bind("<Leave>", self.hide_tip)
 
         # --- ID & RFID ---
         frm_id = ttk.Frame(tab_basis)
@@ -495,7 +503,7 @@ class FilamentApp:
         
         self.last_selected_spool_id = -1
         self.combo_spool.bind("<<ComboboxSelected>>", self.on_spool_changed)
-        self.var_custom_empty.trace_add("write", lambda n, i, m: self.update_net_weight_display())
+        self.var_custom_empty.trace_add("write", self._on_capacity_or_empty_changed)
         
         ttk.Label(tab_basis, text="Original-Inhalt (Netto g):").pack(anchor="w", pady=(10,0))
         self.entry_capacity = ttk.Entry(tab_basis, font=FONT_MAIN, textvariable=self.var_capacity)
@@ -512,6 +520,7 @@ class FilamentApp:
         
         self.entry_gross = ttk.Entry(frm_gross, font=FONT_MAIN, textvariable=self.var_gross)
         self.entry_gross.pack(side="left", fill="x", expand=True)
+        self.entry_gross.bind("<KeyRelease>", self._mark_gross_manual)
         # NEU: Der Sync-Button wird NUR gebaut, wenn er in den Settings aktiv ist!
         if self.settings.get("use_moonraker", False):
             btn_sync = ttk.Button(frm_gross, text="🤖 Sync", width=8, command=self.subtract_printer_usage)
@@ -527,9 +536,17 @@ class FilamentApp:
         self.combo_type.pack(fill="x", pady=2)
         self.combo_type.bind("<<ComboboxSelected>>", self.update_slot_dropdown)
         
-        ttk.Label(tab_basis, text="Slot / Nr.:").pack(anchor="w", pady=(5,0))
+        self.lbl_slot_id = ttk.Label(tab_basis, text="Slot / Nr.:")
+        self.lbl_slot_id.pack(anchor="w", pady=(5,0))
         
-        self.combo_loc_id = ttk.Combobox(tab_basis, font=FONT_MAIN); self.combo_loc_id.pack(fill="x", pady=2)
+        frm_slot = ttk.Frame(tab_basis)
+        frm_slot.pack(fill="x", pady=2)
+        self.combo_loc_id = ttk.Combobox(frm_slot, font=FONT_MAIN)
+        self.combo_loc_id.pack(side="left", fill="x", expand=True)
+        btn_free_slot = ttk.Button(frm_slot, text="📍 Frei", width=6, command=self.select_next_free_slot)
+        btn_free_slot.pack(side="left", padx=(5, 0))
+        btn_free_slot.bind("<Enter>", lambda e: self.show_tip(e, "Nächsten freien Platz im gewählten Regal / AMS auswählen"))
+        btn_free_slot.bind("<Leave>", self.hide_tip)
         self.var_reorder = tk.BooleanVar(); ttk.Checkbutton(tab_basis, text="Auf Einkaufsliste setzen!", variable=self.var_reorder).pack(anchor="w", pady=(6, 4))
 
         # --- NEU: Trocknungs- & Feuchtigkeits-Status ---
@@ -584,11 +601,26 @@ class FilamentApp:
         ttk.Label(tab_erp, text="SKU / Art-Nr.:").grid(row=1, column=0, sticky="w", pady=5)
         self.entry_sku = ttk.Entry(tab_erp); self.entry_sku.grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Label(tab_erp, text="Preis (€):").grid(row=2, column=0, sticky="w", pady=5); self.entry_price = ttk.Entry(tab_erp, textvariable=self.var_price); self.entry_price.grid(row=2, column=1, sticky="ew", pady=2)
-        ttk.Label(tab_erp, text="Link:").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Label(tab_erp, text="Kaufdatum:").grid(row=3, column=0, sticky="w", pady=5)
+        frm_pdate = ttk.Frame(tab_erp)
+        frm_pdate.grid(row=3, column=1, sticky="ew", pady=2)
+        self.entry_purchase_date = ttk.Entry(frm_pdate)
+        self.entry_purchase_date.pack(side="left", fill="x", expand=True)
+        btn_today = ttk.Button(
+            frm_pdate,
+            text="📅",
+            width=3,
+            command=lambda: [self.entry_purchase_date.delete(0, tk.END), self.entry_purchase_date.insert(0, datetime.now().strftime("%d.%m.%Y"))],
+        )
+        btn_today.pack(side="left", padx=(5, 0))
+        btn_today.bind("<Enter>", lambda e: self.show_tip(e, "Heutiges Datum als Kaufdatum eintragen"))
+        btn_today.bind("<Leave>", self.hide_tip)
+
+        ttk.Label(tab_erp, text="Link:").grid(row=4, column=0, sticky="w", pady=5)
         
         # Frame für Link-Eingabe + Button nebeneinander
         frm_link_action = ttk.Frame(tab_erp)
-        frm_link_action.grid(row=3, column=1, sticky="ew", pady=2)
+        frm_link_action.grid(row=4, column=1, sticky="ew", pady=2)
         
         self.entry_link = ttk.Entry(frm_link_action)
         self.entry_link.pack(side="left", fill="x", expand=True)
@@ -598,17 +630,17 @@ class FilamentApp:
         btn_go.pack(side="left", padx=(5, 0))
         btn_go.bind("<Enter>", lambda e: self.show_tip(e, "Link im Browser öffnen (inkl. Affiliate)"))
         btn_go.bind("<Leave>", self.hide_tip)
-        ttk.Separator(tab_erp, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=10)
-        ttk.Label(tab_erp, text="Nozzle Temp (°C):").grid(row=5, column=0, sticky="w", pady=5); self.entry_temp_n = ttk.Entry(tab_erp); self.entry_temp_n.grid(row=5, column=1, sticky="ew", pady=2)
-        ttk.Label(tab_erp, text="Bed Temp (°C):").grid(row=6, column=0, sticky="w", pady=5); self.entry_temp_b = ttk.Entry(tab_erp); self.entry_temp_b.grid(row=6, column=1, sticky="ew", pady=2)
+        ttk.Separator(tab_erp, orient="horizontal").grid(row=5, column=0, columnspan=2, sticky="ew", pady=10)
+        ttk.Label(tab_erp, text="Nozzle Temp (°C):").grid(row=6, column=0, sticky="w", pady=5); self.entry_temp_n = ttk.Entry(tab_erp); self.entry_temp_n.grid(row=6, column=1, sticky="ew", pady=2)
+        ttk.Label(tab_erp, text="Bed Temp (°C):").grid(row=7, column=0, sticky="w", pady=5); self.entry_temp_b = ttk.Entry(tab_erp); self.entry_temp_b.grid(row=7, column=1, sticky="ew", pady=2)
         # --- NEU: Notiz / Kommentar ---
-        ttk.Label(tab_erp, text="Notiz / Kommentar:").grid(row=7, column=0, sticky="w", pady=5)
+        ttk.Label(tab_erp, text="Notiz / Kommentar:").grid(row=8, column=0, sticky="w", pady=5)
         self.entry_note = ttk.Entry(tab_erp)
-        self.entry_note.grid(row=7, column=1, sticky="ew", pady=2)
+        self.entry_note.grid(row=8, column=1, sticky="ew", pady=2)
         # --- NEU: Eigener Hersteller Barcode ---
-        ttk.Label(tab_erp, text="Hersteller Barcode:").grid(row=8, column=0, sticky="w", pady=5)
+        ttk.Label(tab_erp, text="Hersteller Barcode:").grid(row=9, column=0, sticky="w", pady=5)
         self.entry_barcode = ttk.Entry(tab_erp)
-        self.entry_barcode.grid(row=8, column=1, sticky="ew", pady=2)
+        self.entry_barcode.grid(row=9, column=1, sticky="ew", pady=2)
         tab_erp.columnconfigure(1, weight=1)
        
         btn_frame = ttk.Frame(sidebar)
@@ -625,8 +657,15 @@ class FilamentApp:
         action_grid.rowconfigure(1, weight=1, uniform="btn_row")
         action_grid.rowconfigure(2, weight=1, uniform="btn_row")
         
-        # Zeile 1: Hauptaktionen
-        ttk.Button(action_grid, text="Neu Hinzufügen", command=self.add_filament, style="Accent.TButton").grid(row=0, column=0, sticky="nsew", padx=(0, 2), pady=2)
+        # Zeile 1: Hauptaktionen (mit Stückzahl-Spinbox für schnelle Mehrfach-Anlage)
+        frm_add_row = ttk.Frame(action_grid)
+        frm_add_row.grid(row=0, column=0, sticky="nsew", padx=(0, 2), pady=2)
+        ttk.Button(frm_add_row, text="Neu Hinzufügen", command=self.add_filament, style="Accent.TButton").pack(side="left", fill="both", expand=True)
+        self.var_add_qty = tk.IntVar(value=1)
+        self.spin_add_qty = ttk.Spinbox(frm_add_row, from_=1, to=20, width=2, textvariable=self.var_add_qty, font=("Segoe UI", 9, "bold"))
+        self.spin_add_qty.pack(side="left", fill="y", padx=(3, 0))
+        self.spin_add_qty.bind("<Enter>", lambda e: self.show_tip(e, "Anzahl identischer Spulen (1–20) in einem Rutsch anlegen"))
+        self.spin_add_qty.bind("<Leave>", self.hide_tip)
         ttk.Button(action_grid, text="Änderungen Speichern", command=self.update_filament).grid(row=0, column=1, sticky="nsew", padx=(2, 0), pady=2)
         
         # Zeile 2: Tools
@@ -700,7 +739,7 @@ class FilamentApp:
         self.lbl_shortcut_hint = ttk.Label(self.status_bar_frame, text="⌨️ Strg+F: Suche | Strg+N: Neu | Strg+S: Speichern | Strg+Z: Rückgängig | Entf: Löschen | F5: Refresh", font=("Segoe UI", 8), foreground="#888888")
         self.lbl_shortcut_hint.pack(side="right")
 
-        cols_all = ("id", "brand", "material", "color", "subtype", "weight", "flow", "location", "shelf_name", "shelf_row", "shelf_slot", "status")
+        cols_all = ("id", "brand", "material", "color", "subtype", "weight", "flow", "location", "shelf_name", "shelf_row", "shelf_slot", "purchase_date", "status")
         self.tree = ttk.Treeview(table_frame, columns=cols_all, show="tree headings")
         scrollbar = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview); self.tree.configure(yscrollcommand=scrollbar.set); scrollbar.pack(side="right", fill="y"); self.tree.pack(fill="both", expand=True)
         self.tree.column("#0", width=40, anchor="center", stretch=False)
@@ -717,6 +756,7 @@ class FilamentApp:
             ("shelf_name", "Regal", 100, "w"),
             ("shelf_row", "Reihe", 80, "center"),
             ("shelf_slot", "Platz", 80, "center"),
+            ("purchase_date", "Kaufdatum", 90, "center"),
             ("status", "Status", 90, "center")
         ]
         for col, text, w, anchor in columns_info:
@@ -724,7 +764,7 @@ class FilamentApp:
             self.tree.column(col, width=w, anchor=anchor)  # type: ignore
             
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        self.update_locations_dropdown(); self.update_spool_dropdown(); self.update_filter_dropdowns(); self.clear_inputs(); self.refresh_table()
+        self.update_locations_dropdown(); self.update_spool_dropdown(); self.update_filter_dropdowns(); self.update_template_dropdown(); self.clear_inputs(); self.refresh_table()
         
         # Initialisiert die neuen Rechtsklick-Menüs
         self.setup_context_menus()
@@ -970,30 +1010,21 @@ class FilamentApp:
                 if selected_printer_idx > 0 and selected_printer_idx - 1 < len(printers_list):
                     selected_printer = printers_list[selected_printer_idx - 1]
                     
-                kwh = float(self.settings.get("kwh_price", 0.30))
-                
-                watt = 150
-                if selected_printer and selected_printer.get("printer_watts") not in (None, ""):
-                    try: watt = int(selected_printer.get("printer_watts"))
-                    except: pass
-                else:
-                    watt = int(self.settings.get("printer_watts", 150))
-                    
-                wear_val = 0.20
-                if selected_printer and selected_printer.get("wear_per_hour") not in (None, ""):
-                    try: wear_val = float(selected_printer.get("wear_per_hour"))
-                    except: pass
-                else:
-                    wear_val = float(self.settings.get("wear_per_hour", 0.20))
-                    
-                elec = t * (watt / 1000.0) * kwh
-                wear = t * wear_val
-                total = mat + elec + wear
-                margin = int(self.settings.get("profit_margin", 0))
+                from core.print_queue import resolve_printer_cost_rates
+                rates = resolve_printer_cost_rates(self.settings, selected_printer)
+                elec = t * (rates["watts"] / 1000.0) * rates["kwh_price"]
+                wear = t * rates["wear_per_hour"]
+                dep = t * rates["depreciation_per_hour"]
+                total = mat + elec + wear + dep
+                margin = rates["profit_margin"]
                 sell = total * (1 + (margin/100.0))
                 
                 res = f"Gesamt-Gewicht: {total_w:.1f} g\n"
-                res += f"Material: {mat:.2f} € | Strom: {elec:.2f} €\nVerschleiß: {wear:.2f} €\n"
+                res += f"Material: {mat:.2f} € | Strom: {elec:.2f} €\n"
+                if dep > 0:
+                    res += f"Verschleiß: {wear:.2f} € | AfA: {dep:.2f} €\n"
+                else:
+                    res += f"Verschleiß: {wear:.2f} €\n"
                 res += f"--------------------------\nKOSTEN: {total:.2f} €\n"
                 if margin > 0: res += f"VK (+{margin}%): {sell:.2f} €"
                 lbl_res.config(text=res)
@@ -1564,6 +1595,7 @@ class FilamentApp:
             else:
                 self.tree.tag_configure("alert", background="#FFE5E5", foreground="#D9534F")
                 self.tree.tag_configure("grayed", foreground="#8E8E93")
+            self._last_tree_theme = theme
 
         # Update active child windows dynamically (e.g. ShelfVisualizer)
         for child in self.root.winfo_children():
@@ -1612,36 +1644,229 @@ class FilamentApp:
     def get_selected_spool_id(self):
         try: return -1 if self.combo_spool.get() == "-" else int(self.combo_spool.get().split(" - ")[0])
         except: return -1
+    def _get_current_empty_weight(self):
+        spool_id = self.get_selected_spool_id()
+        if spool_id != -1:
+            spool = next((s for s in self.spools if s['id'] == spool_id), None)
+            return float(spool['weight']) if spool else 0.0
+        try:
+            custom_str = self.var_custom_empty.get().strip().replace(',', '.')
+            return float(custom_str) if custom_str else 0.0
+        except (ValueError, TypeError):
+            return 0.0
+
+    def _is_new_spool_mode(self):
+        has_id = hasattr(self, "entry_id") and bool(self.entry_id.get().strip())
+        has_sel = hasattr(self, "tree") and bool(self.tree.selection())
+        return (not has_id) and (not has_sel)
+
+    def _mark_gross_manual(self, event=None):
+        self._gross_manually_edited = bool(self.var_gross.get().strip())
+
+    def _auto_update_gross_for_new_spool(self):
+        if getattr(self, "_auto_gross_guard", False):
+            return
+        if not self._is_new_spool_mode():
+            return
+        if getattr(self, "_gross_manually_edited", False):
+            return
+        if hasattr(self, "combo_type") and self.combo_type.get() == "VERBRAUCHT":
+            return
+        try:
+            cap_str = self.var_capacity.get().strip().replace(',', '.')
+            if not cap_str:
+                return
+            cap = float(cap_str)
+            if cap <= 0:
+                return
+            sp_w = self._get_current_empty_weight()
+            self._auto_gross_guard = True
+            self.var_gross.set(f"{cap + sp_w:g}")
+        except (ValueError, TypeError):
+            pass
+        finally:
+            self._auto_gross_guard = False
+
+    def _on_capacity_or_empty_changed(self, *args):
+        self._auto_update_gross_for_new_spool()
+        self.update_net_weight_display()
+
     def on_spool_changed(self, event=None):
         new_spool_id = self.get_selected_spool_id()
         if new_spool_id != -1: self.var_custom_empty.set("")
         old_spool_id = getattr(self, 'last_selected_spool_id', -1)
-        
-        # Gesetz der Massenerhaltung: Brutto anpassen, Netto bleibt gleich!
+
         if new_spool_id != old_spool_id:
-            old_spool = next((s for s in self.spools if s['id'] == old_spool_id), None)
-            new_spool = next((s for s in self.spools if s['id'] == new_spool_id), None)
-            old_w = old_spool['weight'] if old_spool else 0
-            new_w = new_spool['weight'] if new_spool else 0
-            
-            try:
-                gross_str = self.var_gross.get().strip().replace(',', '.')
-                if gross_str:
-                    new_gross = float(gross_str) - old_w + new_w
-                    self.var_gross.set(f"{new_gross:g}")
-            except: pass
-            self.last_selected_spool_id = new_spool_id
-            
+            if self._is_new_spool_mode() and (not self._gross_manually_edited or not self.var_gross.get().strip()):
+                self.last_selected_spool_id = new_spool_id
+                self._auto_update_gross_for_new_spool()
+            else:
+                # Gesetz der Massenerhaltung: Brutto anpassen, Netto bleibt gleich!
+                old_spool = next((s for s in self.spools if s['id'] == old_spool_id), None)
+                new_spool = next((s for s in self.spools if s['id'] == new_spool_id), None)
+                old_w = old_spool['weight'] if old_spool else 0
+                new_w = new_spool['weight'] if new_spool else 0
+
+                try:
+                    gross_str = self.var_gross.get().strip().replace(',', '.')
+                    if gross_str:
+                        new_gross = float(gross_str) - old_w + new_w
+                        self.var_gross.set(f"{new_gross:g}")
+                except: pass
+                self.last_selected_spool_id = new_spool_id
+
         self.update_net_weight_display()
 
     def set_gross_to_full(self):
         try:
-            cap = float(self.var_capacity.get().strip() or 1000)
-            spool_id = self.get_selected_spool_id()
-            spool = next((s for s in self.spools if s['id'] == spool_id), None)
-            sp_w = spool['weight'] if spool else 0
+            cap = float(self.var_capacity.get().strip().replace(',', '.') or 1000)
+            sp_w = self._get_current_empty_weight()
+            self._gross_manually_edited = False
+            self._auto_gross_guard = True
             self.var_gross.set(f"{cap + sp_w:g}")
         except: pass
+        finally:
+            self._auto_gross_guard = False
+
+    def update_template_dropdown(self):
+        if not hasattr(self, "combo_template"):
+            return
+        placeholder = "— Aus Bestand übernehmen —"
+        seen = {}
+        # Neuere Einträge hinten bevorzugen, damit aktuelle Preise/Spulen übernommen werden
+        for item in self.inventory:
+            brand = str(item.get("brand", "")).strip()
+            mat = str(item.get("material", "")).strip()
+            sub = str(item.get("subtype", "Standard")).strip() or "Standard"
+            if not brand:
+                continue
+            key = (brand.lower(), mat.lower(), sub.lower())
+            seen[key] = item
+
+        self._template_map = {}
+        labels = [placeholder]
+        for key in sorted(seen.keys()):
+            it = seen[key]
+            b = str(it.get("brand", "")).strip()
+            m = str(it.get("material", "")).strip()
+            s = str(it.get("subtype", "Standard")).strip() or "Standard"
+            label = f"{b} · {m}" + (f" ({s})" if s != "Standard" else "")
+            if it.get("price"):
+                label += f" · {it.get('price')}€"
+            self._template_map[label] = it
+            labels.append(label)
+
+        self.combo_template["values"] = labels
+        self.combo_template.set(placeholder)
+
+    def apply_quick_template(self, event=None):
+        sel = self.combo_template.get()
+        tpl = self._template_map.get(sel)
+        if not tpl:
+            return
+
+        # Neue Spule vorbereiten (falls eine bestehende selektiert war, Auswahl lösen)
+        if self.tree.selection():
+            self.tree.selection_remove(self.tree.selection())
+        self.entry_id.delete(0, tk.END)
+        self.entry_rfid.delete(0, tk.END)
+
+        self.entry_brand.set(tpl.get("brand", ""))
+        self.combo_material.set(tpl.get("material", "PLA"))
+        self.combo_subtype.set(tpl.get("subtype", "Standard"))
+        self.var_is_refill.set(bool(tpl.get("is_refill", False)))
+
+        sp_id = tpl.get("spool_id", -1)
+        matched_sp = False
+        for val in self.combo_spool["values"]:
+            if val.startswith(f"{sp_id} -"):
+                self.combo_spool.set(val)
+                matched_sp = True
+                break
+        if not matched_sp:
+            self.combo_spool.current(0)
+        self.last_selected_spool_id = self.get_selected_spool_id()
+
+        if sp_id == -1 and tpl.get("empty_weight") is not None:
+            self.var_custom_empty.set(f"{tpl['empty_weight']:g}")
+        else:
+            self.var_custom_empty.set("")
+
+        self.var_capacity.set(str(tpl.get("capacity", 1000)))
+        self.var_price.set(str(tpl.get("price", "")))
+
+        for widget, key in (
+            (self.entry_supplier, "supplier"),
+            (self.entry_link, "link"),
+            (self.entry_temp_n, "temp_n"),
+            (self.entry_temp_b, "temp_b"),
+        ):
+            widget.delete(0, tk.END)
+            val = tpl.get(key, "")
+            if val:
+                widget.insert(0, str(val))
+
+        self._gross_manually_edited = False
+        self.set_gross_to_full()
+        self.update_net_weight_display()
+        if hasattr(self, "combo_color") and self.combo_color.winfo_exists():
+            self.combo_color.focus_set()
+
+    def find_free_slots(self, loc_type, count=1, start_slot=None):
+        """Liefert bis zu `count` freie Slots für ein Regal oder AMS in regulärer Reihenfolge."""
+        if not loc_type or loc_type in ("LAGER", "VERBRAUCHT"):
+            return []
+
+        if loc_type.startswith("AMS"):
+            all_slots = ["1", "2", "3", "4"]
+        else:
+            all_slots = []
+            shelf_names_all = self.settings.get("shelf_names_v2", {})
+            shelf_names = shelf_names_all.get(loc_type, {})
+            lbl_r = self.settings.get("label_row", "Fach")
+            lbl_c = self.settings.get("label_col", "Slot")
+            for s in parse_shelves_string(self.settings.get("shelves", "REGAL|4|8")):
+                if s["name"] == loc_type:
+                    r, c, log = s["rows"], s["cols"], self.settings.get("logistics_order")
+                    is_double = self.settings.get("double_depth", False)
+                    for rw in (range(r, 0, -1) if log else range(1, r + 1)):
+                        row_name = shelf_names.get(str(rw), f"{lbl_r} {rw}")
+                        for cl in range(1, c + 1):
+                            col_name = shelf_names.get(f"col_{cl}", f"{lbl_c} {cl}")
+                            if is_double:
+                                all_slots.append(f"{row_name} - {col_name} (H)")
+                                all_slots.append(f"{row_name} - {col_name} (V)")
+                            else:
+                                all_slots.append(f"{row_name} - {col_name}")
+                    break
+
+        if not all_slots:
+            return []
+
+        occupied = {
+            str(i.get("loc_id", ""))
+            for i in self.inventory
+            if i.get("type") == loc_type and i.get("type") != "VERBRAUCHT"
+        }
+
+        ordered_slots = all_slots
+        if start_slot and start_slot in all_slots:
+            idx = all_slots.index(start_slot)
+            ordered_slots = all_slots[idx:] + all_slots[:idx]
+
+        free = [sl for sl in ordered_slots if sl not in occupied]
+        return free[:max(1, int(count))]
+
+    def select_next_free_slot(self):
+        loc = self.combo_type.get()
+        if loc in ("LAGER", "VERBRAUCHT", ""):
+            self.combo_loc_id.set("-")
+            return
+        free = self.find_free_slots(loc, count=1)
+        if free:
+            self.combo_loc_id.set(free[0])
+        else:
+            self.show_custom_toast("📍 Kein freier Platz", f"Alle Plätze in '{loc}' sind bereits belegt.")
     
     def deduct_slicer(self):
         """Ersetzt das einfache Abziehen durch den smarten Manuellen Druck-Dialog."""
@@ -1789,13 +2014,11 @@ class FilamentApp:
             self.combo_loc_id.set(new_values[0])
             
         # --- NEU: Dynamisches Wording für das Label ---
-        # Sucht das Widget, das vor der Combobox gepackt wurde (das Label)
-        for child in self.combo_loc_id.master.winfo_children():
-            if isinstance(child, ttk.Label) and ("Slot" in child.cget("text") or "Detail" in child.cget("text")):
-                if loc in ["LAGER", "VERBRAUCHT"] or loc in self.settings.get("custom_locs", ""):
-                    child.config(text="Detail / Info:")
-                else:
-                    child.config(text=f"{self.settings.get('label_col', 'Slot')} / Nr.:")
+        if hasattr(self, "lbl_slot_id") and self.lbl_slot_id.winfo_exists():
+            if loc in ["LAGER", "VERBRAUCHT"] or loc in self.settings.get("custom_locs", ""):
+                self.lbl_slot_id.config(text="Detail / Info:")
+            else:
+                self.lbl_slot_id.config(text=f"{self.settings.get('label_col', 'Slot')} / Nr.:")
     
     def subtract_printer_usage(self):
         url = self.settings.get("printer_url")
@@ -1822,9 +2045,23 @@ class FilamentApp:
         except Exception as e:
             messagebox.showerror("Fehler", f"Berechnungsfehler: {e}")
 
+    @staticmethod
+    def _parse_date_sort_key(date_str):
+        """Normalisiert DD.MM.YYYY, YYYY-MM-DD oder DD/MM/YYYY auf YYYY-MM-DD für chronologische Sortierung."""
+        s = str(date_str or "").strip()
+        if not s or s == "-":
+            return ""
+        for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y", "%d.%m.%y"):
+            try:
+                return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+        return s
+
     def _sort_inventory(self):
         col = getattr(self, 'current_sort_col', 'id')
         reverse = getattr(self, 'current_sort_reverse', False)
+        spool_weight_map = {str(s['id']): s.get('weight', 0) for s in self.spools} if col == "weight" else None
         
         def get_sort_value(i):
             if col == "location":
@@ -1837,7 +2074,7 @@ class FilamentApp:
             elif col == "weight":
                 # Gewicht mit Nullen auffüllen, damit z.B. 50g nicht vor 400g steht
                 try:
-                    w = calculate_net_weight(i.get('weight_gross', '0'), i.get('spool_id', -1), self.spools, i.get('empty_weight'))
+                    w = calculate_net_weight(i.get('weight_gross', '0'), i.get('spool_id', -1), spool_weight_map, i.get('empty_weight'))
                     return f"{float(w):08.2f}"
                 except:
                     return "00000000.00"
@@ -1853,6 +2090,8 @@ class FilamentApp:
                 if " - " in loc_id_str:
                     return loc_id_str.split(" - ", 1)[1].strip()
                 return loc_id_str if loc_id_str else "-"
+            elif col == "purchase_date":
+                return self._parse_date_sort_key(i.get('purchase_date', ''))
             elif col == "status":
                 return "VERBRAUCHT" if i.get('type') == "VERBRAUCHT" else "KAUFEN" if i.get('reorder') else ""
             return str(i.get(col, ""))
@@ -1946,6 +2185,7 @@ class FilamentApp:
         self.inventory.clear()
         self.inventory.extend(prev_inv)
         self.data_manager.save_inventory(self.inventory)
+        self.update_template_dropdown()
         self.refresh_table()
         self.show_custom_toast("↩️ Rückgängig gemacht", f"Aktion '{label}' wurde wiederhergestellt.")
         return "break"
@@ -1968,31 +2208,35 @@ class FilamentApp:
     def refresh_table(self, *args, skip_visualizer=False):
         self._search_debounce_id = None
         self.icon_cache = []
-        for row in self.tree.get_children(): 
-            self.tree.delete(row)
+        existing_rows = self.tree.get_children()
+        if existing_rows:
+            self.tree.delete(*existing_rows)
             
         # --- NEU: Sortiert die Liste vor JEDEM Zeichnen automatisch neu! ---
         self._sort_inventory()
         
         filters = {"material": self.filter_mat_var.get(), "color": self.filter_color_var.get(), "location": self.filter_loc_var.get()}
+        brand_filter = self.filter_brand_var.get()
         
         # Suchbegriff in kleine Buchstaben umwandeln und in einzelne Wörter zerlegen
         search_term = self.search_var.get().lower().strip()
         search_words = search_term.split() if search_term else []
+
+        # O(1)-Lookup-Map für Spulen-Leergewichte (einmal pro Refresh statt O(N*M))
+        spool_weight_map = {str(s['id']): s.get('weight', 0) for s in self.spools}
+        net_cache = {}
+        hex_strip_re = re.compile(r'\s*\(\s*#[0-9a-fA-F]{6}\s*\)')
         
         shown_count = 0
         # Wir übergeben "" an den DataManager, da wir die Textsuche jetzt viel mächtiger hier selbst machen!
         for i in self.data_manager.get_filtered_inventory(self.inventory, "", filters):
             # Manueller Hersteller-Filter
-            if self.filter_brand_var.get() != "Alle Hersteller" and i.get('brand') != self.filter_brand_var.get():
+            if brand_filter != "Alle Hersteller" and i.get('brand') != brand_filter:
                 continue
                 
-            # --- DIE NEUE OMNI-SUCHE ---
+            # --- DIE NEUE OMNI-SUCHE (ohne riesige Logbuch-Historie) ---
             if search_words:
-                # Wirft ALLE Werte (ID, Farbe, SKU, Link, Notiz etc.) in einen riesigen String
-                all_values = " ".join(str(v) for v in i.values() if v is not None).lower()
-                
-                # Prüft, ob JEDES eingegebene Wort irgendwo in diesem Spulen-Datensatz vorkommt
+                all_values = " ".join(str(v) for k, v in i.items() if k != "history" and v is not None).lower()
                 if not all(word in all_values for word in search_words):
                     continue
 
@@ -2002,7 +2246,9 @@ class FilamentApp:
             icon = create_color_icon(get_colors_from_text(i['color']))
             self.icon_cache.append(icon)
             
-            net = calculate_net_weight(i.get('weight_gross', '0'), i.get('spool_id', -1), self.spools, i.get('empty_weight'))
+            sid_str = str(i['id'])
+            net = calculate_net_weight(i.get('weight_gross', '0'), i.get('spool_id', -1), spool_weight_map, i.get('empty_weight'))
+            net_cache[sid_str] = net
             try:
                 cap_val = float(i.get('capacity', 1000) or 1000)
                 pct = max(0, int(round((net / cap_val) * 100))) if cap_val > 0 else 0
@@ -2012,8 +2258,7 @@ class FilamentApp:
             flow_val = i.get('flow', 'Auto' if 'bambu' in i['brand'].lower() else '-')
             
             # --- NEU: Optik-Filter für die Farbanzeige in der Liste ---
-            # Schneidet alles ab, was wie ein Hex-Code in Klammern aussieht
-            display_color = re.sub(r'\s*\(\s*#[0-9a-fA-F]{6}\s*\)', '', i.get('color', '')).strip()
+            display_color = hex_strip_re.sub('', i.get('color', '')).strip()
             
             shelf_name = i['type']
             shelf_row = "-"
@@ -2026,28 +2271,39 @@ class FilamentApp:
             elif loc_id_str in ["", "-"]:
                 shelf_slot = "-"
                 
-            self.tree.insert("", "end", iid=str(i['id']), image=icon, values=(
+            purchase_date_disp = str(i.get('purchase_date', '') or '').strip() or "-"
+            self.tree.insert("", "end", iid=sid_str, image=icon, values=(
                 i['id'], i['brand'], i.get('material', '-'), display_color, i.get('subtype', 'Standard'), 
-                weight_disp, flow_val, loc_s, shelf_name, shelf_row, shelf_slot, stat
+                weight_disp, flow_val, loc_s, shelf_name, shelf_row, shelf_slot, purchase_date_disp, stat
             ), tags=(["alert"] if i.get('reorder') else ["grayed"] if i['type'] == "VERBRAUCHT" else []))
             shown_count += 1
             
         theme = self.settings.get("theme", "dark")
-        if theme == "dark":
-            self.tree.tag_configure("alert", background="#3D1E1E", foreground="#FF6B6B")
-            self.tree.tag_configure("grayed", foreground="#7C7C80")
-        else:
-            self.tree.tag_configure("alert", background="#FFE5E5", foreground="#D9534F")
-            self.tree.tag_configure("grayed", foreground="#8E8E93")
+        if getattr(self, "_last_tree_theme", None) != theme:
+            if theme == "dark":
+                self.tree.tag_configure("alert", background="#3D1E1E", foreground="#FF6B6B")
+                self.tree.tag_configure("grayed", foreground="#7C7C80")
+            else:
+                self.tree.tag_configure("alert", background="#FFE5E5", foreground="#D9534F")
+                self.tree.tag_configure("grayed", foreground="#8E8E93")
+            self._last_tree_theme = theme
 
-        # --- NEU: Live-Statusleiste aktualisieren ---
+        # --- NEU: Live-Statusleiste aktualisieren (nutzt bereits berechnetes net_cache + O(1)-Map) ---
         if hasattr(self, "lbl_status_bar") and self.lbl_status_bar.winfo_exists():
-            active_spools = [x for x in self.inventory if x.get("type") != "VERBRAUCHT"]
+            active_count = 0
             total_net_g = 0.0
             total_val_eur = 0.0
-            reorder_cnt = sum(1 for x in self.inventory if x.get("reorder"))
-            for x in active_spools:
-                n_g = calculate_net_weight(x.get("weight_gross", "0"), x.get("spool_id", -1), self.spools, x.get("empty_weight"))
+            reorder_cnt = 0
+            for x in self.inventory:
+                if x.get("reorder"):
+                    reorder_cnt += 1
+                if x.get("type") == "VERBRAUCHT":
+                    continue
+                active_count += 1
+                x_id = str(x.get("id"))
+                n_g = net_cache.get(x_id)
+                if n_g is None:
+                    n_g = calculate_net_weight(x.get("weight_gross", "0"), x.get("spool_id", -1), spool_weight_map, x.get("empty_weight"))
                 total_net_g += n_g
                 try:
                     p = float(str(x.get("price", "0")).replace(",", ".") or 0.0)
@@ -2058,7 +2314,7 @@ class FilamentApp:
                     pass
             filter_info = f" (Gefiltert: {shown_count})" if shown_count != len(self.inventory) else ""
             self.lbl_status_bar.config(
-                text=f"📦 {len(active_spools)} aktive Spulen{filter_info}   |   ⚖️ {total_net_g / 1000.0:.2f} kg Bestand   |   💰 {total_val_eur:.2f} € Lagerwert   |   🛒 {reorder_cnt} auf Einkaufsliste"
+                text=f"📦 {active_count} aktive Spulen{filter_info}   |   ⚖️ {total_net_g / 1000.0:.2f} kg Bestand   |   💰 {total_val_eur:.2f} € Lagerwert   |   🛒 {reorder_cnt} auf Einkaufsliste"
             )
 
         # --- NEU: Live-Update für ein offenes Finanz-Dashboard (Pylance-sicher!) ---
@@ -2097,7 +2353,7 @@ class FilamentApp:
                 try: custom_empty = float(self.var_custom_empty.get().replace(',', '.'))
                 except: pass
                 
-            return {"id": self.entry_id.get().strip() if self.entry_id.get().strip() else None, "rfid": self.entry_rfid.get().strip(), "brand": self.entry_brand.get().strip(), "material": self.combo_material.get().strip(), "color": self.combo_color.get().strip(), "subtype": self.combo_subtype.get().strip(), "type": self.combo_type.get(), "loc_id": self.combo_loc_id.get().strip(), "flow": self.entry_flow.get().strip(), "pa": self.entry_pa.get().strip(), "spool_id": spool_id, "empty_weight": custom_empty, "weight_gross": gross_val, "capacity": cap, "is_refill": self.var_is_refill.get(), "is_empty": self.combo_type.get() == "VERBRAUCHT", "reorder": self.var_reorder.get(), "supplier": self.entry_supplier.get().strip(), "sku": self.entry_sku.get().strip(), "price": self.var_price.get().strip(), "link": self.entry_link.get().strip(), "temp_n": self.entry_temp_n.get().strip(), "temp_b": self.entry_temp_b.get().strip(), "note": self.entry_note.get().strip(), "barcode": self.entry_barcode.get().strip()}
+            return {"id": self.entry_id.get().strip() if self.entry_id.get().strip() else None, "rfid": self.entry_rfid.get().strip(), "brand": self.entry_brand.get().strip(), "material": self.combo_material.get().strip(), "color": self.combo_color.get().strip(), "subtype": self.combo_subtype.get().strip(), "type": self.combo_type.get(), "loc_id": self.combo_loc_id.get().strip(), "flow": self.entry_flow.get().strip(), "pa": self.entry_pa.get().strip(), "spool_id": spool_id, "empty_weight": custom_empty, "weight_gross": gross_val, "capacity": cap, "is_refill": self.var_is_refill.get(), "is_empty": self.combo_type.get() == "VERBRAUCHT", "reorder": self.var_reorder.get(), "supplier": self.entry_supplier.get().strip(), "sku": self.entry_sku.get().strip(), "price": self.var_price.get().strip(), "purchase_date": self.entry_purchase_date.get().strip(), "link": self.entry_link.get().strip(), "temp_n": self.entry_temp_n.get().strip(), "temp_b": self.entry_temp_b.get().strip(), "note": self.entry_note.get().strip(), "barcode": self.entry_barcode.get().strip()}
             
         except Exception as e: 
             messagebox.showwarning("Eingabe-Fehler", f"Bitte prüfe deine Eingaben!\nHast du vielleicht Text in ein Zahlenfeld getippt?\n\nFehler-Details:\n{e}")
@@ -2158,35 +2414,88 @@ class FilamentApp:
     def add_filament(self):
         d = self.get_input_data()
         if not d: return
-        
+
+        try:
+            qty = max(1, min(20, int(self.var_add_qty.get()))) if hasattr(self, "var_add_qty") else 1
+        except (ValueError, TypeError, tk.TclError):
+            qty = 1
+
+        if qty == 1:
+            if d['id'] is not None:
+                if any(str(i['id']) == str(d['id']) for i in self.inventory):
+                    messagebox.showerror("Halt Stop!", f"Die ID {d['id']} existiert bereits in deinem Lager!\nBitte wähle eine andere ID oder lass das Feld leer.")
+                    return
+            else:
+                max_num = 0
+                for item in self.inventory:
+                    if str(item['id']).isdigit():
+                        max_num = max(max_num, int(item['id']))
+                d['id'] = str(max_num + 1)
+
+            col = self.check_location_collision(d['type'], d['loc_id'])
+            if col:
+                msg = f"Der Platz {d['type']} {d['loc_id']} ist bereits belegt durch:\n#{col['id']} {col.get('brand','')} {col.get('color','')}\n\nTrotzdem dort speichern (führt zu doppelter Belegung)?"
+                if not messagebox.askyesno("⚠️ Platz belegt", msg):
+                    return
+
+            d['id'] = str(d['id'])
+            self._push_undo_snapshot(f"Spule #{d['id']} hinzugefügt")
+            self.inventory.append(d)
+            self.learn_dropdown_values(d)
+            self.data_manager.save_inventory(self.inventory); self.broadcast_mqtt()
+            self.update_template_dropdown()
+            self.refresh_table()
+            self.clear_inputs()
+            return
+
+        # --- Mehrfach-Anlage (qty > 1) ---
+        existing_ids = {str(i['id']) for i in self.inventory}
         if d['id'] is not None:
-            # Wir vergleichen jetzt als TEXT (str)
-            if any(str(i['id']) == str(d['id']) for i in self.inventory):
-                messagebox.showerror("Halt Stop!", f"Die ID {d['id']} existiert bereits in deinem Lager!\nBitte wähle eine andere ID oder lass das Feld leer.")
+            if not str(d['id']).isdigit():
+                messagebox.showerror("Mehrfach-Anlage", "Für mehrere Spulen gleichzeitig bitte eine numerische Start-ID eingeben oder das ID-Feld leer lassen.")
                 return
+            start_id = int(d['id'])
         else:
-            # NEU: Wir suchen die höchste ZAHL unter allen IDs, ignorieren aber Text-IDs (wie PLA-01)
             max_num = 0
             for item in self.inventory:
                 if str(item['id']).isdigit():
                     max_num = max(max_num, int(item['id']))
-            d['id'] = str(max_num + 1)
-            
-        # NEU: Kollisionsprüfung
-        col = self.check_location_collision(d['type'], d['loc_id'])
-        if col:
-            msg = f"Der Platz {d['type']} {d['loc_id']} ist bereits belegt durch:\n#{col['id']} {col.get('brand','')} {col.get('color','')}\n\nTrotzdem dort speichern (führt zu doppelter Belegung)?"
-            if not messagebox.askyesno("⚠️ Platz belegt", msg):
-                return
-                
-        # Zwingend als String (Text) speichern
-        d['id'] = str(d['id'])
-        self._push_undo_snapshot(f"Spule #{d['id']} hinzugefügt")
-        self.inventory.append(d)
+            start_id = max_num + 1
+
+        new_ids = []
+        cand = start_id
+        while len(new_ids) < qty:
+            if str(cand) not in existing_ids:
+                new_ids.append(str(cand))
+                existing_ids.add(str(cand))
+            cand += 1
+
+        free_slots = self.find_free_slots(d['type'], count=qty, start_slot=d['loc_id'])
+        is_slotted_loc = bool(d['type'] and d['type'] not in ("LAGER", "VERBRAUCHT") and (d['type'].startswith("AMS") or any(s['name'] == d['type'] for s in parse_shelves_string(self.settings.get("shelves", "REGAL|4|8")))))
+
+        self._push_undo_snapshot(f"{qty} Spulen hinzugefügt")
+        overflow_count = 0
+        for idx, nid in enumerate(new_ids):
+            item_copy = dict(d)
+            item_copy['id'] = nid
+            if idx > 0:
+                item_copy['rfid'] = ""
+            if is_slotted_loc:
+                if idx < len(free_slots):
+                    item_copy['loc_id'] = free_slots[idx]
+                else:
+                    item_copy['type'] = "LAGER"
+                    item_copy['loc_id'] = "-"
+                    overflow_count += 1
+            self.inventory.append(item_copy)
+
         self.learn_dropdown_values(d)
         self.data_manager.save_inventory(self.inventory); self.broadcast_mqtt()
+        self.update_template_dropdown()
         self.refresh_table()
         self.clear_inputs()
+        extra_info = f" ({overflow_count}× ins LAGER verschoben, da Regal voll)" if overflow_count else ""
+        self.show_custom_toast("➕ Mehrfach-Anlage", f"{qty} Spulen angelegt (#{new_ids[0]} – #{new_ids[-1]}){extra_info}.")
 
     def update_filament(self):
         sel = self.tree.selection()
@@ -2236,6 +2545,7 @@ class FilamentApp:
         self.inventory[idx] = d
         self.learn_dropdown_values(d)
         self.data_manager.save_inventory(self.inventory)
+        self.update_template_dropdown()
         self.refresh_table()
         self.tree.selection_set(str(d['id']))
 
@@ -2256,6 +2566,7 @@ class FilamentApp:
         self.inventory = [i for i in self.inventory if str(i['id']) not in sel_set]
         self.data_manager.save_inventory(self.inventory)
         self.broadcast_mqtt()
+        self.update_template_dropdown()
         self.refresh_table()
         self.clear_inputs()
 
@@ -2290,25 +2601,35 @@ class FilamentApp:
         for val in self.combo_spool['values']:
             if val.startswith(f"{i.get('spool_id', -1)} -"): self.combo_spool.set(val); break
         self.var_capacity.set(str(i.get('capacity', 1000))); gross = str(i.get('weight_gross', '0')).replace(',', '.'); float_g = float(gross) if gross else 0; self.var_gross.set(str(float_g).rstrip('0').rstrip('.') if float_g > 0 else "0"); self.var_price.set(str(i.get('price', ''))); self.update_net_weight_display(); 
-        self.entry_supplier.insert(0, i.get('supplier', '')); self.entry_sku.insert(0, i.get('sku', '')); self.entry_link.insert(0, i.get('link', '')); self.entry_temp_n.insert(0, i.get('temp_n', '')); self.entry_temp_b.insert(0, i.get('temp_b', '')); self.entry_note.insert(0, i.get('note', '')); self.entry_barcode.insert(0, i.get('barcode', ''));
+        self.entry_supplier.insert(0, i.get('supplier', '')); self.entry_sku.insert(0, i.get('sku', '')); self.entry_purchase_date.insert(0, i.get('purchase_date', '')); self.entry_link.insert(0, i.get('link', '')); self.entry_temp_n.insert(0, i.get('temp_n', '')); self.entry_temp_b.insert(0, i.get('temp_b', '')); self.entry_note.insert(0, i.get('note', '')); self.entry_barcode.insert(0, i.get('barcode', ''));
         self.var_is_refill.set(i.get('is_refill', False))
         self.last_selected_type = self.combo_type.get()
+        self._gross_manually_edited = True
         self._update_drying_status_label(i)
     
     def clear_inputs(self, deselect=True):
         self.last_selected_spool_id = -1
-        self.var_custom_empty.set("")
-        for e in [self.entry_id, self.entry_rfid, self.entry_brand, self.entry_flow, self.entry_pa, self.entry_supplier, self.entry_sku, self.entry_link, self.entry_temp_n, self.entry_temp_b, self.entry_note, self.entry_barcode]: 
-            e.delete(0, tk.END)
-        self.var_capacity.set("1000")
-        self.var_gross.set("")
-        self.var_price.set("")
-        self.combo_color.set("")
-        self.combo_loc_id.set("")
-        self.combo_material.current(0)
-        self.combo_subtype.current(0)
-        self.combo_type.set("LAGER")
-        self.combo_spool.current(0)
+        self._gross_manually_edited = False
+        self._auto_gross_guard = True
+        try:
+            self.var_custom_empty.set("")
+            for e in [self.entry_id, self.entry_rfid, self.entry_brand, self.entry_flow, self.entry_pa, self.entry_supplier, self.entry_sku, self.entry_purchase_date, self.entry_link, self.entry_temp_n, self.entry_temp_b, self.entry_note, self.entry_barcode]: 
+                e.delete(0, tk.END)
+            self.var_capacity.set("1000")
+            self.var_gross.set("")
+            self.var_price.set("")
+            self.combo_color.set("")
+            self.combo_loc_id.set("")
+            self.combo_material.current(0)
+            self.combo_subtype.current(0)
+            self.combo_type.set("LAGER")
+            self.combo_spool.current(0)
+            if hasattr(self, "var_add_qty"):
+                self.var_add_qty.set(1)
+            if hasattr(self, "combo_template") and self.combo_template["values"]:
+                self.combo_template.current(0)
+        finally:
+            self._auto_gross_guard = False
         self.update_net_weight_display()
         self.update_slot_dropdown()
         self.var_reorder.set(False)
@@ -3576,7 +3897,7 @@ class FilamentApp:
         self.menu_header.add_checkbutton(label="Regale spalten (Ort aufteilen)", variable=self.var_split_shelves, command=self.toggle_split_shelves)
         self.menu_header.add_separator()
         
-        default_visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "status"]
+        default_visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "purchase_date", "status"]
         visible_now = self._normalize_visible_columns(self.settings.get("visible_columns", default_visible), split)
             
         self.settings["visible_columns"] = visible_now
@@ -3586,11 +3907,11 @@ class FilamentApp:
             all_cols = {"id": "ID", "brand": "Marke", "material": "Material", "color": "Farbe", 
                         "subtype": "Effekt / Typ", "weight": "Rest(g)", "flow": "Flow", 
                         "shelf_name": "Regal", "shelf_row": "Reihe", "shelf_slot": "Platz",
-                        "status": "Status"}
+                        "purchase_date": "Kaufdatum", "status": "Status"}
         else:
             all_cols = {"id": "ID", "brand": "Marke", "material": "Material", "color": "Farbe", 
                         "subtype": "Effekt / Typ", "weight": "Rest(g)", "flow": "Flow", 
-                        "location": "Ort", "status": "Status"}
+                        "location": "Ort", "purchase_date": "Kaufdatum", "status": "Status"}
                         
         def toggle_column():
             new_visible = [col for col, var in self.col_vars.items() if var.get()]
@@ -3638,9 +3959,9 @@ class FilamentApp:
     def reset_standard_columns(self):
         split = self.settings.get("split_shelves_columns", False)
         if split:
-            visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "shelf_name", "shelf_row", "shelf_slot", "status"]
+            visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "shelf_name", "shelf_row", "shelf_slot", "purchase_date", "status"]
         else:
-            visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "status"]
+            visible = ["id", "brand", "material", "color", "subtype", "weight", "flow", "location", "purchase_date", "status"]
         self.settings["visible_columns"] = visible
         self.data_manager.save_settings(self.settings)
         self.setup_context_menus()

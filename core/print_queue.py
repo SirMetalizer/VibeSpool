@@ -45,6 +45,217 @@ def safe_int(value, default=0):
     except (ValueError, TypeError):
         return default
 
+
+def resolve_printer_cost_rates(settings, printer=None):
+    """Ermittelt Strompreis, Watt, Verschleiß, optionale Drucker-Abschreibung (€/h) und Marge."""
+    settings = settings or {}
+    kwh_price = safe_float(settings.get("kwh_price"), 0.30)
+
+    if printer and printer.get("printer_watts") not in (None, ""):
+        watts = safe_int(printer.get("printer_watts"), 150)
+    else:
+        watts = safe_int(settings.get("printer_watts"), 150)
+
+    if printer and printer.get("wear_per_hour") not in (None, ""):
+        wear_per_hour = safe_float(printer.get("wear_per_hour"), 0.20)
+    else:
+        wear_per_hour = safe_float(settings.get("wear_per_hour"), 0.20)
+
+    # Optionale Drucker-Abschreibung (AfA pro Druckstunde, Standard: 0.0 = aus)
+    depreciation_per_hour = 0.0
+    if printer and printer.get("depreciation_per_hour") not in (None, ""):
+        depreciation_per_hour = max(0.0, safe_float(printer.get("depreciation_per_hour"), 0.0))
+    elif printer and safe_float(printer.get("purchase_price"), 0.0) > 0 and safe_float(printer.get("lifespan_hours"), 0.0) > 0:
+        depreciation_per_hour = safe_float(printer.get("purchase_price"), 0.0) / safe_float(printer.get("lifespan_hours"), 1.0)
+    elif settings.get("depreciation_per_hour") not in (None, ""):
+        depreciation_per_hour = max(0.0, safe_float(settings.get("depreciation_per_hour"), 0.0))
+    elif safe_float(settings.get("printer_purchase_price"), 0.0) > 0 and safe_float(settings.get("printer_lifespan_hours"), 0.0) > 0:
+        depreciation_per_hour = safe_float(settings.get("printer_purchase_price"), 0.0) / safe_float(settings.get("printer_lifespan_hours"), 1.0)
+
+    margin_percent = safe_int(settings.get("profit_margin"), 0)
+
+    return {
+        "kwh_price": kwh_price,
+        "watts": watts,
+        "wear_per_hour": wear_per_hour,
+        "depreciation_per_hour": depreciation_per_hour,
+        "profit_margin": margin_percent,
+    }
+
+
+def is_job_completed(job):
+    """Prüft, ob ein Auftrag bereits abgeschlossen / erledigt ist."""
+    return "erledigt" in str((job or {}).get("status", "")).lower()
+
+
+def calculate_job_cost_breakdown(duration_single, qty, spool_weights, other_expenses, settings, inventory, printer=None):
+    """Berechnet Material-, Strom-, Verschleiß- und optionale Abschreibungskosten für einen Auftrag."""
+    qty = max(1, safe_int(qty, 1))
+    duration_single = max(0.0, safe_float(duration_single, 0.0))
+    duration_total = duration_single * qty
+    other_exp = max(0.0, safe_float(other_expenses, 0.0))
+
+    rates = resolve_printer_cost_rates(settings, printer)
+    strom_single = duration_single * (rates["watts"] / 1000.0) * rates["kwh_price"]
+    wear_single = duration_single * rates["wear_per_hour"]
+    depreciation_single = duration_single * rates["depreciation_per_hour"]
+    margin_percent = rates["profit_margin"]
+
+    weights = {}
+    total_weight_single = 0.0
+    for sp_id, w_raw in (spool_weights or {}).items():
+        w_val = max(0.0, safe_float(w_raw, 0.0))
+        weights[str(sp_id)] = w_val
+        total_weight_single += w_val
+
+    inv_map = {str(i.get("id")): i for i in (inventory or [])}
+    total_cost_single = 0.0
+    total_mat_cost_single = 0.0
+    spool_mat_costs = {}
+
+    for sp_id, w_val in weights.items():
+        if w_val <= 0:
+            spool_mat_costs[sp_id] = 0.0
+            continue
+        sp = inv_map.get(sp_id)
+        if not sp:
+            spool_mat_costs[sp_id] = 0.0
+            continue
+
+        mat_cost = 0.0
+        try:
+            price = float(str(sp.get("price", "0")).replace(",", "."))
+            cap = float(str(sp.get("capacity", "1000")))
+            if cap > 0:
+                mat_cost = w_val * (price / cap)
+        except (ValueError, TypeError):
+            pass
+
+        spool_mat_costs[sp_id] = mat_cost
+        total_mat_cost_single += mat_cost
+        share = (w_val / total_weight_single) if total_weight_single > 0 else 0.0
+        spool_share_cost = (
+            mat_cost
+            + (strom_single * share)
+            + (wear_single * share)
+            + (depreciation_single * share)
+        )
+        total_cost_single += spool_share_cost
+
+    print_sell_price_single = total_cost_single * (1 + (margin_percent / 100.0))
+    total_cost = (total_cost_single * qty) + other_exp
+    sell_price = (print_sell_price_single * qty) + other_exp
+
+    if qty > 1:
+        if margin_percent > 0:
+            est_price_str = (
+                f"Einzeln: {total_cost_single:.2f} € (VK: {print_sell_price_single:.2f} €) | "
+                f"GESAMT ({qty} Stk): {total_cost:.2f} € (VK: {sell_price:.2f} €)"
+            )
+        else:
+            est_price_str = f"Einzeln: {total_cost_single:.2f} € | GESAMT ({qty} Stk): {total_cost:.2f} €"
+    else:
+        if margin_percent > 0:
+            est_price_str = f"{total_cost:.2f} € (VK: {sell_price:.2f} €)"
+        else:
+            est_price_str = f"{sell_price:.2f} €"
+
+    return {
+        "duration_single": duration_single,
+        "duration_total": duration_total,
+        "qty": qty,
+        "est_weight_single": total_weight_single,
+        "est_weight_total": total_weight_single * qty,
+        "material_cost": total_mat_cost_single * qty,
+        "electricity_cost": strom_single * qty,
+        "wear_cost": wear_single * qty,
+        "depreciation_cost": depreciation_single * qty,
+        "other_expenses": other_exp,
+        "cost_single": total_cost_single,
+        "sell_single": print_sell_price_single,
+        "total_cost": total_cost,
+        "sell_price": sell_price,
+        "est_price": est_price_str,
+        "margin_percent": margin_percent,
+        "spool_mat_costs": spool_mat_costs,
+    }
+
+
+def recalculate_job_costs(job, settings, inventory):
+    """
+    Führt eine kaufmännische Nachkalkulation für einen einzelnen Auftrag durch.
+    Überschreibt NUR Kalkulationswerte (EK, Kalk. VK, Kostenbestandteile), niemals Status oder Ist-Erlös.
+    """
+    old_cost = safe_float(job.get("total_cost"), 0.0)
+    old_sell = safe_float(job.get("sell_price"), 0.0)
+
+    printers = (settings or {}).get("printers", [])
+    printer_id = job.get("printer_id", "")
+    printer = next((p for p in printers if p.get("id") == printer_id), None)
+
+    duration_single = safe_float(job.get("print_time"), 0.0)
+    qty = max(1, safe_int(job.get("quantity", 1), 1))
+    spool_weights = job.get("spool_weights") or {}
+    other_expenses = safe_float(job.get("other_expenses"), 0.0)
+
+    bd = calculate_job_cost_breakdown(
+        duration_single=duration_single,
+        qty=qty,
+        spool_weights=spool_weights,
+        other_expenses=other_expenses,
+        settings=settings,
+        inventory=inventory,
+        printer=printer,
+    )
+
+    job.update({
+        "est_weight": f"{bd['est_weight_total']:.1f}".replace(".0", ""),
+        "est_time": f"{bd['duration_total']:.1f}".replace(".0", ""),
+        "est_price": bd["est_price"],
+        "material_cost": bd["material_cost"],
+        "electricity_cost": bd["electricity_cost"],
+        "wear_cost": bd["wear_cost"],
+        "depreciation_cost": bd["depreciation_cost"],
+        "other_expenses": bd["other_expenses"],
+        "cost_single": bd["cost_single"],
+        "sell_single": bd["sell_single"],
+        "total_cost": bd["total_cost"],
+        "sell_price": bd["sell_price"],
+        "recalculated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    })
+    return old_cost, bd["total_cost"], old_sell, bd["sell_price"]
+
+
+def recalculate_open_jobs(jobs, settings, inventory):
+    """
+    Kalkuliert alle OFFENEN Aufträge mit den aktuellen Einstellungen und Spulenpreisen neu.
+    Bereits erledigte / verkaufte Aufträge bleiben garantiert unberührt!
+    """
+    recalculated = 0
+    skipped_completed = 0
+    changed = 0
+    delta_cost = 0.0
+    delta_sell = 0.0
+
+    for job in jobs:
+        if is_job_completed(job):
+            skipped_completed += 1
+            continue
+        old_c, new_c, old_s, new_s = recalculate_job_costs(job, settings, inventory)
+        recalculated += 1
+        if abs(new_c - old_c) >= 0.005 or abs(new_s - old_s) >= 0.005:
+            changed += 1
+            delta_cost += (new_c - old_c)
+            delta_sell += (new_s - old_s)
+
+    return {
+        "recalculated": recalculated,
+        "skipped_completed": skipped_completed,
+        "changed": changed,
+        "delta_cost": round(delta_cost, 2),
+        "delta_sell": round(delta_sell, 2),
+    }
+
 class JobImageViewerDialog(tk.Toplevel):
     def __init__(self, parent, img_path, title="Modell-Bild"):
         super().__init__(parent)
@@ -206,36 +417,27 @@ class JobDeductionDialog(tk.Toplevel):
                 messagebox.showwarning("Fehler", "Der Gesamtverbrauch muss größer als 0 sein!", parent=self)
                 return
                 
-            # Kosten-Parameter aus Settings holen
-            kwh_price = safe_float(self.app.settings.get("kwh_price"), 0.30)
-            
-            # Drucker-spezifische Werte holen
+            # Kosten-Parameter aus Settings & Drucker holen (inkl. optionaler Abschreibung)
             printer_id = self.job.get("printer_id", "")
             printers = self.app.settings.get("printers", [])
             printer = next((p for p in printers if p.get("id") == printer_id), None)
-            
-            watts = 150
-            if printer and printer.get("printer_watts") not in (None, ""):
-                watts = safe_int(printer.get("printer_watts"), 150)
-            else:
-                watts = safe_int(self.app.settings.get("printer_watts"), 150)
-                
-            wear_price = 0.20
-            if printer and printer.get("wear_per_hour") not in (None, ""):
-                wear_price = safe_float(printer.get("wear_per_hour"), 0.20)
-            else:
-                wear_price = safe_float(self.app.settings.get("wear_per_hour"), 0.20)
-                
-            margin_percent = safe_int(self.app.settings.get("profit_margin"), 0)
-            
+
+            rates = resolve_printer_cost_rates(self.app.settings, printer)
+            kwh_price = rates["kwh_price"]
+            watts = rates["watts"]
+            wear_price = rates["wear_per_hour"]
+            depreciation_price = rates["depreciation_per_hour"]
+            margin_percent = rates["profit_margin"]
+
             strom_gesamt = duration * (watts / 1000.0) * kwh_price
             wear_gesamt = duration * wear_price
-            
+            depreciation_gesamt = duration * depreciation_price
+
             # Für jede Spule einzeln berechnen und abziehen
             for sp in self.matched_spools:
                 w_val = weights[sp['id']]
                 if w_val <= 0: continue
-                
+
                 # Materialkosten
                 mat_cost = 0.0
                 try:
@@ -243,9 +445,14 @@ class JobDeductionDialog(tk.Toplevel):
                     cap = float(str(sp.get('capacity', '1000')))
                     if cap > 0: mat_cost = w_val * (price / cap)
                 except: pass
-                
+
                 anteil = w_val / total_weight
-                echte_kosten = mat_cost + (strom_gesamt * anteil) + (wear_gesamt * anteil)
+                echte_kosten = (
+                    mat_cost
+                    + (strom_gesamt * anteil)
+                    + (wear_gesamt * anteil)
+                    + (depreciation_gesamt * anteil)
+                )
                 vk_preis = echte_kosten * (1 + (margin_percent / 100.0))
                 
                 # Brutto reduzieren
@@ -329,7 +536,23 @@ class PrintQueueDialog(tk.Toplevel):
         # LINKE SEITE
         frm_left = ttk.Frame(main_paned)
         main_paned.add(frm_left, weight=1)
-        
+
+        # Kaufmännische Nachkalkulation (Toolbar unterhalb der Auftragsliste)
+        frm_recalc = ttk.Frame(frm_left)
+        frm_recalc.pack(fill="x", side="bottom", pady=(6, 0))
+        self.btn_recalc_open = ttk.Button(
+            frm_recalc,
+            text="🔄 Offene neu kalkulieren",
+            command=self.recalculate_all_open_jobs,
+        )
+        self.btn_recalc_open.pack(side="left", padx=(0, 5))
+        self.btn_recalc_selected = ttk.Button(
+            frm_recalc,
+            text="🔄 Nachkalkulieren",
+            command=self.recalculate_selected_job,
+        )
+        self.btn_recalc_selected.pack(side="left")
+
         self.queue_notebook = ttk.Notebook(frm_left)
         self.queue_notebook.pack(fill="both", expand=True)
         
@@ -667,94 +890,61 @@ class PrintQueueDialog(tk.Toplevel):
         except ValueError:
             m_val = 0.0
         duration_single = h_val + (m_val / 60.0)
-        
+
         qty = safe_int(self.ent_quantity.get(), 1)
-        if qty < 1: qty = 1
-        
+        if qty < 1:
+            qty = 1
+
         duration_total = duration_single * qty
         if qty > 1 and duration_single > 0:
             tot_h, tot_m = decimal_to_hm(duration_total)
             self.lbl_total_time.config(text=f"(Gesamt: {tot_h} Std {tot_m} Min)")
         else:
             self.lbl_total_time.config(text="")
-            
-        kwh_price = safe_float(self.app.settings.get("kwh_price"), 0.30)
-        
-        # Drucker-spezifische Werte holen
+
         selected_printer_idx = self.combo_printer.current()
         selected_printer = None
         if selected_printer_idx > 0 and selected_printer_idx - 1 < len(self.printers_list):
             selected_printer = self.printers_list[selected_printer_idx - 1]
-            
-        watts = 150
-        if selected_printer and selected_printer.get("printer_watts") not in (None, ""):
-            watts = safe_int(selected_printer.get("printer_watts"), 150)
-        else:
-            watts = safe_int(self.app.settings.get("printer_watts"), 150)
-            
-        wear_price = 0.20
-        if selected_printer and selected_printer.get("wear_per_hour") not in (None, ""):
-            wear_price = safe_float(selected_printer.get("wear_per_hour"), 0.20)
-        else:
-            wear_price = safe_float(self.app.settings.get("wear_per_hour"), 0.20)
-            
-        margin_percent = safe_int(self.app.settings.get("profit_margin"), 0)
-        
-        strom_single = duration_single * (watts / 1000.0) * kwh_price
-        wear_single = duration_single * wear_price
-        
-        total_weight_single = 0.0
+
         weights = {}
         for sp_id, (ent, _, _) in self.selected_spool_entries.items():
             try:
                 w_val = float(ent.get().replace(",", "."))
             except ValueError:
                 w_val = 0.0
-            weights[sp_id] = w_val
-            total_weight_single += w_val
-            
-        if qty > 1 and total_weight_single > 0:
-            self.lbl_total_weight.config(text=f"(Gesamt: {(total_weight_single * qty):.1f} g)")
-        else:
-            self.lbl_total_weight.config(text="")
-            
-        total_cost_single = 0.0
-        total_mat_cost_single = 0.0
-        for sp_id, w_val in weights.items():
-            ent, _, lbl_price = self.selected_spool_entries[sp_id]
-            if w_val <= 0:
-                lbl_price.config(text="0.00 €")
-                continue
-            sp = next((i for i in self.app.inventory if str(i['id']) == sp_id), None)
-            if not sp:
-                lbl_price.config(text="0.00 €")
-                continue
-            
-            mat_cost = 0.0
-            try:
-                price = float(str(sp.get('price', '0')).replace(',', '.'))
-                cap = float(str(sp.get('capacity', '1000')))
-                if cap > 0: mat_cost = w_val * (price / cap)
-            except: pass
-            
-            total_mat_cost_single += mat_cost
-            share = w_val / total_weight_single if total_weight_single > 0 else 0.0
-            spool_share_cost = mat_cost + (strom_single * share) + (wear_single * share)
-            total_cost_single += spool_share_cost
-            
-            lbl_price.config(text=f"{mat_cost:.2f} €")
-            
+            weights[str(sp_id)] = w_val
+
         try:
             other_exp = float(self.ent_other_expenses.get().replace(",", ".")) if self.ent_other_expenses.get() else 0.0
         except ValueError:
             other_exp = 0.0
 
-        print_sell_price_single = total_cost_single * (1 + (margin_percent / 100.0))
-        
-        # Batch totals
-        total_cost = (total_cost_single * qty) + other_exp
-        sell_price = (print_sell_price_single * qty) + other_exp
-        
+        bd = calculate_job_cost_breakdown(
+            duration_single=duration_single,
+            qty=qty,
+            spool_weights=weights,
+            other_expenses=other_exp,
+            settings=self.app.settings,
+            inventory=self.app.inventory,
+            printer=selected_printer,
+        )
+
+        if qty > 1 and bd["est_weight_single"] > 0:
+            self.lbl_total_weight.config(text=f"(Gesamt: {bd['est_weight_total']:.1f} g)")
+        else:
+            self.lbl_total_weight.config(text="")
+
+        for sp_id, (_, _, lbl_price) in self.selected_spool_entries.items():
+            mat_c = bd["spool_mat_costs"].get(str(sp_id), 0.0)
+            lbl_price.config(text=f"{mat_c:.2f} €")
+
+        total_cost_single = bd["cost_single"]
+        print_sell_price_single = bd["sell_single"]
+        total_cost = bd["total_cost"]
+        sell_price = bd["sell_price"]
+        margin_percent = bd["margin_percent"]
+
         if qty > 1:
             if margin_percent > 0:
                 res_text = f"Einzeln: {total_cost_single:.2f} € (VK: {print_sell_price_single:.2f} €)  |  GESAMT ({qty} Stk): {total_cost:.2f} € (VK: {sell_price:.2f} €)"
@@ -766,18 +956,24 @@ class PrintQueueDialog(tk.Toplevel):
             else:
                 res_text = f"Errechneter Preis: {total_cost:.2f} €"
         self.lbl_calc_price.config(text=res_text)
-        
-        breakdown_text = f"Material: {(total_mat_cost_single * qty):.2f} € | Strom: {(strom_single * qty):.2f} € | Verschleiß: {(wear_single * qty):.2f} €"
+
+        breakdown_text = (
+            f"Material: {bd['material_cost']:.2f} € | "
+            f"Strom: {bd['electricity_cost']:.2f} € | "
+            f"Verschleiß: {bd['wear_cost']:.2f} €"
+        )
+        if bd["depreciation_cost"] > 0:
+            breakdown_text += f" | Abschreibung: {bd['depreciation_cost']:.2f} €"
         if other_exp > 0:
             breakdown_text += f" | Sonstiges: {other_exp:.2f} €"
         self.lbl_calc_breakdown.config(text=breakdown_text)
-        
+
         # Actual sell price calculation
         try:
             actual_price_val = float(self.ent_actual_sell_price.get().replace(",", ".")) if self.ent_actual_sell_price.get() else 0.0
         except ValueError:
             actual_price_val = 0.0
-            
+
         if actual_price_val > 0:
             profit = actual_price_val - total_cost
             if profit >= 0:
@@ -1163,81 +1359,34 @@ class PrintQueueDialog(tk.Toplevel):
         except ValueError:
             m_val = 0.0
         duration_single = h_val + (m_val / 60.0)
-        duration_total = duration_single * qty
-        
-        est_weight_single = sum(spool_weights.values())
-        est_weight_total = est_weight_single * qty
-        
-        kwh_price = safe_float(self.app.settings.get("kwh_price"), 0.30)
-        
+
         selected_printer_idx = self.combo_printer.current()
         printer_id = ""
         selected_printer = None
         if selected_printer_idx > 0 and selected_printer_idx - 1 < len(self.printers_list):
             selected_printer = self.printers_list[selected_printer_idx - 1]
             printer_id = selected_printer.get("id", "")
-            
-        watts = 150
-        if selected_printer and selected_printer.get("printer_watts") not in (None, ""):
-            watts = safe_int(selected_printer.get("printer_watts"), 150)
-        else:
-            watts = safe_int(self.app.settings.get("printer_watts"), 150)
-            
-        wear_price = 0.20
-        if selected_printer and selected_printer.get("wear_per_hour") not in (None, ""):
-            wear_price = safe_float(selected_printer.get("wear_per_hour"), 0.20)
-        else:
-            wear_price = safe_float(self.app.settings.get("wear_per_hour"), 0.20)
-            
-        margin_percent = safe_int(self.app.settings.get("profit_margin"), 0)
-        
-        strom_single = duration_single * (watts / 1000.0) * kwh_price
-        wear_single = duration_single * wear_price
-        
-        total_cost_single = 0.0
-        total_mat_cost_single = 0.0
-        for sp_id, w_val in spool_weights.items():
-            if w_val <= 0: continue
-            sp = next((i for i in self.app.inventory if str(i['id']) == sp_id), None)
-            if not sp: continue
-            
-            mat_cost = 0.0
-            try:
-                price = float(str(sp.get('price', '0')).replace(',', '.'))
-                cap = float(str(sp.get('capacity', '1000')))
-                if cap > 0: mat_cost = w_val * (price / cap)
-            except: pass
-            
-            total_mat_cost_single += mat_cost
-            share = w_val / est_weight_single if est_weight_single > 0 else 0.0
-            spool_share_cost = mat_cost + (strom_single * share) + (wear_single * share)
-            total_cost_single += spool_share_cost
-            
+
         try:
             other_expenses = float(self.ent_other_expenses.get().replace(",", ".")) if self.ent_other_expenses.get() else 0.0
         except ValueError:
             other_expenses = 0.0
 
-        print_sell_price_single = total_cost_single * (1 + (margin_percent / 100.0))
-        total_cost = (total_cost_single * qty) + other_expenses
-        sell_price = (print_sell_price_single * qty) + other_expenses
-        
+        bd = calculate_job_cost_breakdown(
+            duration_single=duration_single,
+            qty=qty,
+            spool_weights=spool_weights,
+            other_expenses=other_expenses,
+            settings=self.app.settings,
+            inventory=self.app.inventory,
+            printer=selected_printer,
+        )
+
         try:
             actual_sell_price = float(self.ent_actual_sell_price.get().replace(",", ".")) if self.ent_actual_sell_price.get() else 0.0
         except ValueError:
             actual_sell_price = 0.0
-        
-        if qty > 1:
-            if margin_percent > 0:
-                est_price_str = f"Einzeln: {total_cost_single:.2f} € (VK: {print_sell_price_single:.2f} €) | GESAMT ({qty} Stk): {total_cost:.2f} € (VK: {sell_price:.2f} €)"
-            else:
-                est_price_str = f"Einzeln: {total_cost_single:.2f} € | GESAMT ({qty} Stk): {total_cost:.2f} €"
-        else:
-            if margin_percent > 0:
-                est_price_str = f"{total_cost:.2f} € (VK: {sell_price:.2f} €)"
-            else:
-                est_price_str = f"{sell_price:.2f} €"
- 
+
         # Get selected project_id
         selected_path = self.combo_project.get()
         proj_id = self.project_path_to_id.get(selected_path, "")
@@ -1254,17 +1403,18 @@ class PrintQueueDialog(tk.Toplevel):
             "spool_weights": spool_weights,
             "print_time": duration_single,
             "notes": self.txt_notes.get("1.0", tk.END).strip(),
-            "est_weight": f"{est_weight_total:.1f}".replace(".0", ""),
-            "est_time": f"{duration_total:.1f}".replace(".0", ""),
-            "est_price": est_price_str,
-            "material_cost": total_mat_cost_single * qty,
-            "electricity_cost": strom_single * qty,
-            "wear_cost": wear_single * qty,
-            "other_expenses": other_expenses,
-            "cost_single": total_cost_single,
-            "sell_single": print_sell_price_single,
-            "total_cost": total_cost,
-            "sell_price": sell_price,
+            "est_weight": f"{bd['est_weight_total']:.1f}".replace(".0", ""),
+            "est_time": f"{bd['duration_total']:.1f}".replace(".0", ""),
+            "est_price": bd["est_price"],
+            "material_cost": bd["material_cost"],
+            "electricity_cost": bd["electricity_cost"],
+            "wear_cost": bd["wear_cost"],
+            "depreciation_cost": bd["depreciation_cost"],
+            "other_expenses": bd["other_expenses"],
+            "cost_single": bd["cost_single"],
+            "sell_single": bd["sell_single"],
+            "total_cost": bd["total_cost"],
+            "sell_price": bd["sell_price"],
             "actual_sell_price": actual_sell_price
         }
 
@@ -1349,6 +1499,76 @@ class PrintQueueDialog(tk.Toplevel):
             self.save_jobs_and_sync()
             self.refresh_list()
             self.reset_form()
+
+    def recalculate_all_open_jobs(self):
+        """Kalkuliert alle offenen Aufträge mit den aktuellen Einstellungen/Preisen neu (Archiv bleibt unangetastet)."""
+        open_jobs = [j for j in self.jobs if not is_job_completed(j)]
+        if not open_jobs:
+            messagebox.showinfo(
+                "Nachkalkulation",
+                "Es gibt aktuell keine offenen Aufträge zum Neu-Kalkulieren.\n"
+                "(Bereits erledigte Aufträge im Archiv werden zum Schutz historischer Einnahmen nicht automatisch geändert.)",
+                parent=self,
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Offene Aufträge neu kalkulieren",
+            f"Sollen alle {len(open_jobs)} offenen Aufträge mit den aktuellen Strom-, Verschleiß-, "
+            f"Abschreibungs- und Filamentpreisen neu kalkuliert werden?\n\n"
+            f"Hinweis: Bereits erledigte Aufträge im Archiv bleiben unberührt.",
+            parent=self,
+        ):
+            return
+
+        summary = recalculate_open_jobs(self.jobs, self.app.settings, self.app.inventory)
+        self.save_jobs_and_sync()
+        self.refresh_list()
+        if self.selected_job_id:
+            self.recalculate_price()
+
+        delta_c = summary["delta_cost"]
+        sign_c = "+" if delta_c >= 0 else ""
+        messagebox.showinfo(
+            "Nachkalkulation abgeschlossen",
+            f"Offene Aufträge geprüft: {summary['recalculated']}\n"
+            f"Davon preislich geändert: {summary['changed']} ({sign_c}{delta_c:.2f} € EK)\n"
+            f"Erledigte Aufträge übersprungen: {summary['skipped_completed']}",
+            parent=self,
+        )
+
+    def recalculate_selected_job(self):
+        """Führt eine gezielte Nachkalkulation für den aktuell gewählten Auftrag durch."""
+        if not self.selected_job_id:
+            messagebox.showinfo("Nachkalkulation", "Bitte wähle zuerst einen Auftrag in der Liste aus.", parent=self)
+            return
+
+        job = next((j for j in self.jobs if j.get("id") == self.selected_job_id), None)
+        if not job:
+            return
+
+        if is_job_completed(job):
+            if not messagebox.askyesno(
+                "⚠️ Erledigten Auftrag nachkalkulieren?",
+                f"Der Auftrag '{job.get('title', '')}' ist bereits als 'Erledigt' abgeschlossen.\n\n"
+                f"Eine Nachkalkulation aktualisiert die hinterlegten Kosten (EK) und den kalkulierten VK "
+                f"mit den aktuellen Einstellungen (der tatsächliche Ist-Erlös bleibt erhalten).\n\n"
+                f"Möchtest du diesen erledigten Auftrag wirklich nachkalkulieren?",
+                parent=self,
+            ):
+                return
+
+        old_c, new_c, old_s, new_s = recalculate_job_costs(job, self.app.settings, self.app.inventory)
+        self.save_jobs_and_sync()
+        self.refresh_list()
+        self.recalculate_price()
+        messagebox.showinfo(
+            "Nachkalkulation",
+            f"Auftrag '{job.get('title', '')}' wurde neu kalkuliert:\n\n"
+            f"Kosten (EK): {old_c:.2f} €  →  {new_c:.2f} €\n"
+            f"Kalk. VK: {old_s:.2f} €  →  {new_s:.2f} €",
+            parent=self,
+        )
 
     def open_url(self):
         url = self.ent_link.get().strip()

@@ -1,6 +1,6 @@
 # 🧵 VibeSpool - Das smarte Filament-Management-System
 
-![Version](https://img.shields.io/badge/version-2.6.0-blue.svg)
+![Version](https://img.shields.io/badge/version-2.6.1-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -9,10 +9,18 @@
 <img width="1924" height="1044" alt="VibeSpool Main Dashboard" src="https://github.com/user-attachments/assets/7234891c-0458-478b-8c5a-7d9e6cd184cb" />
 ---
 
-## 🆕 Was ist neu in Version 2.6.0? ("Cloud-Sammel-Abzug, Mobile Action-Mode & Trocknungs-Pro Update")
-Dieses große Feature-, Performance- und Sicherheits-Update hebt Cloud-Sync, Smartphone-Bedienung, Filamenttrocknung und Datensicherheit auf das nächste Level!
+## 🆕 Was ist neu in Version 2.6.1? ("Nachkalkulation, Abschreibung, Kaufdatum & Speed-Create Update")
+Dieses Update erweitert VibeSpool um kaufmännische Nachkalkulation, optionale Drucker-Abschreibung, das Kaufdatum für jede Spule, deutlich schnelleres Anlegen neuer Filamente sowie spürbare Performance-Verbesserungen!
 
-### ✨ Die Highlights in v2.6.0:
+### ✨ Die Highlights in v2.6.1:
+
+* **🔄 Kaufmännische Nachkalkulation im Auftragsplaner:** Neue Buttons **`🔄 Offene neu kalkulieren`** und **`🔄 Nachkalkulieren`** aktualisieren offene Druckaufträge per Klick auf geänderte Strom-, Verschleiß-, Abschreibungs-, Margen- oder Spulenpreise – bereits erledigte/verkaufte Aufträge bleiben dabei geschützt und werden niemals automatisch überschrieben.
+* **📉 Optionale Drucker-Abschreibung (AfA pro Stunde):** Global unter `⚙️ Optionen → 💰 Druckkosten-Rechner` sowie individuell pro Drucker optional hinterlegbar (automatische Berechnung aus *Kaufpreis ÷ Nutzungsdauer* oder direkte `€/h`-Eingabe; leer/0 = deaktiviert). Fließt nahtlos in Auftragsplaner, Job-Abzug, Schnellrechner, manuelle Buchung und Cloud-Abzug ein.
+* **📅 Kaufdatum für Filamente:** Neues Feld `Kaufdatum` inkl. `📅`-Heute-Button im Tab *Kaufmännisch*, chronologisch sortierbare Spalte `Kaufdatum` in der Hauptübersicht (per Rechtsklick ein-/ausblendbar) sowie auswählbare Spalte im PDF-Bestandsexport.
+* **⚡ Vereinfachtes Anlegen neuer Spulen:** Neue **`⚡ Vorlage`**-Auswahl aus bestehendem Bestand, automatische Brutto-Vollgewichtsberechnung (`Kapazität + Leergewicht`) bei neuen Spulen ohne Überschreiben manueller Waagenwerte, **`📍 Frei`**-Button für den nächsten freien Regal-/AMS-Platz sowie Stückzahl-Spinbox (`1–20`) neben *Neu Hinzufügen* für Mehrfach-Anlage in einem Schritt.
+* **🚀 Performance-Boost:** `@lru_cache` für Farb-Parsing, O(1)-Lookup für Spulen-Leergewichte in Tabelle & Sortierung, Single-Pass-Statusleiste, Ausschluss großer Logbuch-Historien aus der Omni-Suche sowie entschlackte Start-Imports für schnelleren Programmstart.
+
+### ✨ Highlights aus Version 2.6.0:
 
 * **☁️ Cloud-Sammel-Abzug & Mehrfach-Ignorieren:** In der Bambu-Cloud-Historie mehrere Druckaufträge gleichzeitig markieren (`Strg`/`Shift`, `Strg+A` oder `☑️ Alle offenen`) und in einem scrollbaren **Sammel-Abzug Side-Panel** (mit Smart-Match, globalem Quellen-Override & Undo) auf einmal abziehen oder gebündelt ignorieren.
 * **📱 Mobile Companion Action-Mode & Sicherheit:** Gehärteter Mobile-Server mit Session-Token im QR-Code und `POST /action`; direkt am Handy **⚖️ Schnell-Wiegen (Brutto)**, **⚡ 1-Tap-Umbuchung** (Trockner-Direkttausch, AMS 1–4, Lager, Leer) und **📋 Offline-Bestandssuche**.

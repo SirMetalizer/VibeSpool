@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import os
@@ -12,6 +13,11 @@ logger = logging.getLogger("vibespool.utils")
 
 # Abwärtskompatibler Alias auf die zentrale Farb-Tabelle in core/colors.py
 COLOR_MAP = NAME_TO_HEX
+
+_HEX_RE = re.compile(r'#[0-9a-fA-F]{6}')
+_HEX_STRIP_RE = re.compile(r'\s*\(?#[0-9a-fA-F]{6}\)?')
+_DEFAULT_UNIFIED_MAP = {**NAME_TO_HEX, **FALLBACK_COLOR_MAP}
+_DEFAULT_UNIFIED_KEYS = tuple(sorted(_DEFAULT_UNIFIED_MAP.keys(), key=len, reverse=True))
 
 def load_json(filename, default):
     if not os.path.exists(filename): return default
@@ -55,96 +61,100 @@ def save_json(filename, data):
             except OSError:
                 pass
 
-def get_colors_from_text(text, custom_presets=None):
+def _hex_to_rgb(hex_str):
+    hex_str = hex_str.lstrip('#')
+    return tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4))
+
+
+def _rgb_to_hex(rgb):
+    return '#{:02X}{:02X}{:02X}'.format(*[max(0, min(255, int(c))) for c in rgb])
+
+
+def _make_darker(hex_val):
+    try:
+        r, g, b = _hex_to_rgb(hex_val)
+        return _rgb_to_hex((r * 0.6, g * 0.6, b * 0.6))
+    except Exception:
+        return hex_val
+
+
+def _make_lighter(hex_val):
+    try:
+        r, g, b = _hex_to_rgb(hex_val)
+        return _rgb_to_hex((r * 0.6 + 255 * 0.4, g * 0.6 + 255 * 0.4, b * 0.6 + 255 * 0.4))
+    except Exception:
+        return hex_val
+
+
+def _make_jade(hex_val):
+    try:
+        r, g, b = _hex_to_rgb(hex_val)
+        jr, jg, jb = _hex_to_rgb("#00A86B")
+        return _rgb_to_hex((r * 0.8 + jr * 0.2, g * 0.8 + jg * 0.2, b * 0.8 + jb * 0.2))
+    except Exception:
+        return hex_val
+
+
+def _make_neon(hex_val):
+    try:
+        r, g, b = _hex_to_rgb(hex_val)
+        mx = max(r, g, b)
+        if mx == 0:
+            return "#39FF14"
+        scale = 255.0 / mx
+        return _rgb_to_hex((r * scale, g * scale, b * scale))
+    except Exception:
+        return hex_val
+
+
+@functools.lru_cache(maxsize=2048)
+def _get_colors_from_text_cached(text, presets_tuple):
     if not text:
-        return ["#FFFFFF"]
+        return ("#FFFFFF",)
 
-    def hex_to_rgb(hex_str):
-        hex_str = hex_str.lstrip('#')
-        return tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4))
-
-    def rgb_to_hex(rgb):
-        return '#{:02X}{:02X}{:02X}'.format(*[max(0, min(255, int(c))) for c in rgb])
-
-    def make_darker(hex_val):
-        try:
-            r, g, b = hex_to_rgb(hex_val)
-            return rgb_to_hex((r * 0.6, g * 0.6, b * 0.6))
-        except Exception:
-            return hex_val
-
-    def make_lighter(hex_val):
-        try:
-            r, g, b = hex_to_rgb(hex_val)
-            return rgb_to_hex((r * 0.6 + 255 * 0.4, g * 0.6 + 255 * 0.4, b * 0.6 + 255 * 0.4))
-        except Exception:
-            return hex_val
-
-    def make_jade(hex_val):
-        try:
-            r, g, b = hex_to_rgb(hex_val)
-            jr, jg, jb = hex_to_rgb("#00A86B")
-            return rgb_to_hex((r * 0.8 + jr * 0.2, g * 0.8 + jg * 0.2, b * 0.8 + jb * 0.2))
-        except Exception:
-            return hex_val
-
-    def make_neon(hex_val):
-        try:
-            r, g, b = hex_to_rgb(hex_val)
-            mx = max(r, g, b)
-            if mx == 0:
-                return "#39FF14"
-            scale = 255.0 / mx
-            return rgb_to_hex((r * scale, g * scale, b * scale))
-        except Exception:
-            return hex_val
-
-    # Zentrale Farb-Tabelle aus core/colors.py kopieren (für optionale Custom-Presets)
-    color_map = NAME_TO_HEX.copy()
-    
-    # Custom presets einlesen, falls vorhanden
-    if custom_presets:
-        for preset in custom_presets:
-            hex_match = re.search(r'#[0-9a-fA-F]{6}', preset)
+    if presets_tuple:
+        color_map = NAME_TO_HEX.copy()
+        for preset in presets_tuple:
+            hex_match = _HEX_RE.search(preset)
             if hex_match:
                 hex_code = hex_match.group(0).upper()
-                name_part = re.sub(r'\s*\(?#[0-9a-fA-F]{6}\)?', '', preset).strip().lower()
+                name_part = _HEX_STRIP_RE.sub('', preset).strip().lower()
                 if name_part:
                     color_map[name_part] = hex_code
-
-    # Combined map for unified color parsing
-    unified_map = color_map.copy()
-    unified_map.update(FALLBACK_COLOR_MAP)
+        unified_map = color_map
+        unified_map.update(FALLBACK_COLOR_MAP)
+        sorted_keys = sorted(unified_map.keys(), key=len, reverse=True)
+    else:
+        unified_map = _DEFAULT_UNIFIED_MAP
+        sorted_keys = _DEFAULT_UNIFIED_KEYS
 
     modifiers = COLOR_MODIFIERS
-
     result_colors = []
-    
+
     for part in text.split('/'):
         part = part.strip()
         if not part:
             continue
-        
+
         # Check 1: Hex-Codes finden
-        hex_matches = re.findall(r'#[0-9a-fA-F]{6}', part)
+        hex_matches = _HEX_RE.findall(part)
         if hex_matches:
             for hm in hex_matches:
                 result_colors.append(hm.upper())
             continue
-            
+
         part_lower = part.lower()
-        
+
         # Check 1.5: Rainbow / Regenbogen
         if "rainbow" in part_lower or "regenbogen" in part_lower:
             result_colors.extend(["#FF0000", "#FFA500", "#FFFF00", "#008000", "#0000FF", "#4B0082", "#EE82EE"])
             continue
-            
+
         # Mehrere Farben im String finden
         found_matches = []
         temp_text = part_lower
-        
-        # Echte Farben und Fallbacks
-        for name in sorted(unified_map.keys(), key=len, reverse=True):
+
+        for name in sorted_keys:
             start = 0
             while True:
                 idx = temp_text.find(name, start)
@@ -153,11 +163,10 @@ def get_colors_from_text(text, custom_presets=None):
                 found_matches.append((idx, name, unified_map[name]))
                 temp_text = temp_text[:idx] + " " * len(name) + temp_text[idx + len(name):]
                 start = idx + len(name)
-                
-        # Wenn Übereinstimmungen gefunden wurden, verarbeiten wir sie unter Berücksichtigung von Modifikatoren
+
         if found_matches:
             found_matches.sort()
-            
+
             part_modifiers = []
             part_base_colors = []
             for idx, name, hex_val in found_matches:
@@ -165,33 +174,38 @@ def get_colors_from_text(text, custom_presets=None):
                     part_modifiers.append(modifiers[name])
                 else:
                     part_base_colors.append(hex_val)
-                    
-            # Wenn wir nur Modifikatoren haben, behandeln wir den ersten Modifikator als Basisfarbe
+
             if not part_base_colors and part_modifiers:
                 for idx, name, hex_val in found_matches:
                     if name in modifiers:
                         part_base_colors.append(hex_val)
                         part_modifiers.remove(modifiers[name])
                         break
-                        
-            # Modifikatoren auf alle Basisfarben in diesem Teil anwenden
+
             for base_color in part_base_colors:
                 modified_color = base_color
                 for mod in part_modifiers:
                     if mod == "dark":
-                        modified_color = make_darker(modified_color)
+                        modified_color = _make_darker(modified_color)
                     elif mod == "light":
-                        modified_color = make_lighter(modified_color)
+                        modified_color = _make_lighter(modified_color)
                     elif mod == "jade":
-                        modified_color = make_jade(modified_color)
+                        modified_color = _make_jade(modified_color)
                     elif mod == "neon":
-                        modified_color = make_neon(modified_color)
+                        modified_color = _make_neon(modified_color)
                 result_colors.append(modified_color)
             continue
-            
+
         result_colors.append("#CCCCCC")
-            
-    return result_colors if result_colors else ["#FFFFFF"]
+
+    return tuple(result_colors) if result_colors else ("#FFFFFF",)
+
+
+def get_colors_from_text(text, custom_presets=None):
+    if not text:
+        return ["#FFFFFF"]
+    presets_tuple = tuple(custom_presets) if custom_presets else ()
+    return list(_get_colors_from_text_cached(str(text), presets_tuple))
 
 _ICON_CACHE = {}
 _ICON_CACHE_ROOT = None

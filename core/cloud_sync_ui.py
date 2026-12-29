@@ -11,6 +11,8 @@ from core.bambu_cloud import BambuCloudAPI
 from core.logic import calculate_net_weight
 from core.utils import ScrollableFrame, center_window
 
+from core.print_queue import resolve_printer_cost_rates
+
 logger = logging.getLogger("vibespool.cloud_sync")
 
 
@@ -330,6 +332,8 @@ def apply_cloud_deductions(app, deduction_batches):
         job_date_str = job.get("date") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         job_day = str(job_date_str).split(" ")[0].split("T")[0]
         duration, _, wear_price, _, strom_kosten = compute_job_cost_params(app, job, printer)
+        rates = resolve_printer_cost_rates(app.settings, printer)
+        depreciation_kosten = duration * rates["depreciation_per_hour"]
 
         job_deducted = 0.0
         job_cost = 0.0
@@ -352,7 +356,12 @@ def apply_cloud_deductions(app, deduction_batches):
                 pass
 
             anteil = (w_val / total_weight) if total_weight > 0 else 1.0
-            echte_kosten = mat_cost + (strom_kosten * anteil) + ((duration * wear_price) * anteil)
+            echte_kosten = (
+                mat_cost
+                + (strom_kosten * anteil)
+                + ((duration * wear_price) * anteil)
+                + (depreciation_kosten * anteil)
+            )
             vk_preis = echte_kosten * (1 + (margin_percent / 100.0))
 
             item.setdefault("history", []).append({

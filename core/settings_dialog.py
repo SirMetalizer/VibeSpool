@@ -178,7 +178,7 @@ class SettingsDialog(tk.Toplevel):
         self.nb.add(tab_fin, text="💰 Druckkosten-Rechner")
 
         ttk.Label(tab_fin, text="Druckkosten & Gewerbe-Kalkulation", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 10))
-        ttk.Label(tab_fin, text="VibeSpool nutzt diese Werte, um bei jedem Druck die exakten Gesamtkosten (Material + Strom + Verschleiß) zu berechnen.", foreground="gray", wraplength=450).pack(anchor="w", pady=(0, 15))
+        ttk.Label(tab_fin, text="VibeSpool nutzt diese Werte, um bei jedem Druck die exakten Gesamtkosten (Material + Strom + Verschleiß + optionale Abschreibung) zu berechnen.", foreground="gray", wraplength=480).pack(anchor="w", pady=(0, 15))
 
         frm_calc = ttk.Frame(tab_fin, padding=10)
         frm_calc.pack(fill="x")
@@ -207,6 +207,53 @@ class SettingsDialog(tk.Toplevel):
         self.ent_margin = ttk.Entry(frm_calc, width=15)
         self.ent_margin.insert(0, str(self.settings.get("profit_margin", "0")))
         self.ent_margin.grid(row=5, column=1, sticky="w", padx=10, pady=5)
+
+        ttk.Separator(frm_calc, orient="horizontal").grid(row=6, column=0, columnspan=2, sticky="ew", pady=10)
+
+        # --- NEU: Optionale Drucker-Abschreibung (AfA) ---
+        ttk.Label(frm_calc, text="Drucker-Abschreibung / AfA (optional):", font=("Segoe UI", 10, "bold")).grid(row=7, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
+        ttk.Label(frm_calc, text="Anschaffungspreis Drucker (€):").grid(row=8, column=0, sticky="w", pady=4)
+        self.ent_purchase_price = ttk.Entry(frm_calc, width=15)
+        p_price_val = self.settings.get("printer_purchase_price", 0.0)
+        self.ent_purchase_price.insert(0, f"{float(p_price_val):g}" if p_price_val else "")
+        self.ent_purchase_price.grid(row=8, column=1, sticky="w", padx=10, pady=4)
+
+        ttk.Label(frm_calc, text="Erwartete Nutzungsdauer (Druckstunden):").grid(row=9, column=0, sticky="w", pady=4)
+        self.ent_lifespan_hours = ttk.Entry(frm_calc, width=15)
+        life_val = self.settings.get("printer_lifespan_hours", 0.0)
+        self.ent_lifespan_hours.insert(0, f"{float(life_val):g}" if life_val else "")
+        self.ent_lifespan_hours.grid(row=9, column=1, sticky="w", padx=10, pady=4)
+
+        ttk.Label(frm_calc, text="Abschreibung pro Stunde (€/h):").grid(row=10, column=0, sticky="w", pady=4)
+        self.ent_depreciation = ttk.Entry(frm_calc, width=15)
+        dep_val = self.settings.get("depreciation_per_hour", 0.0)
+        self.ent_depreciation.insert(0, f"{float(dep_val):.2f}" if dep_val else "")
+        self.ent_depreciation.grid(row=10, column=1, sticky="w", padx=10, pady=4)
+
+        ttk.Label(
+            frm_calc,
+            text="Optional (leer oder 0 = deaktiviert). Wird aus Preis ÷ Stunden berechnet oder direkt eingetragen.\nIndividuelle Werte pro Drucker lassen sich im Tab 'Drucker & Sync' hinterlegen.",
+            font=("Segoe UI", 8),
+            foreground="gray",
+            wraplength=460,
+        ).grid(row=11, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        def _auto_calc_global_dep(event=None):
+            try:
+                p_str = self.ent_purchase_price.get().strip().replace(",", ".")
+                h_str = self.ent_lifespan_hours.get().strip().replace(",", ".")
+                if p_str and h_str:
+                    p_v = float(p_str)
+                    h_v = float(h_str)
+                    if p_v > 0 and h_v > 0:
+                        self.ent_depreciation.delete(0, tk.END)
+                        self.ent_depreciation.insert(0, f"{(p_v / h_v):.2f}")
+            except ValueError:
+                pass
+
+        self.ent_purchase_price.bind("<KeyRelease>", _auto_calc_global_dep)
+        self.ent_lifespan_hours.bind("<KeyRelease>", _auto_calc_global_dep)
         
         # TAB 5: SYSTEM
         tab_sys = ttk.Frame(self.nb, padding=15)
@@ -809,6 +856,20 @@ class SettingsDialog(tk.Toplevel):
             except: wear_val = 0.0
             try: margin_val = int(self.ent_margin.get())
             except: margin_val = 0
+            try:
+                p_price_str = self.ent_purchase_price.get().strip().replace(',', '.')
+                purchase_price_val = max(0.0, float(p_price_str)) if p_price_str else 0.0
+            except: purchase_price_val = 0.0
+            try:
+                life_str = self.ent_lifespan_hours.get().strip().replace(',', '.')
+                lifespan_hours_val = max(0.0, float(life_str)) if life_str else 0.0
+            except: lifespan_hours_val = 0.0
+            try:
+                dep_str = self.ent_depreciation.get().strip().replace(',', '.')
+                depreciation_val = max(0.0, float(dep_str)) if dep_str else 0.0
+            except: depreciation_val = 0.0
+            if depreciation_val == 0.0 and purchase_price_val > 0 and lifespan_hours_val > 0 and not self.ent_depreciation.get().strip():
+                depreciation_val = round(purchase_price_val / lifespan_hours_val, 4)
 
             # Kompatibilitätswerte für alten Code ermitteln
             printers = self.settings.get("printers", [])
@@ -828,7 +889,10 @@ class SettingsDialog(tk.Toplevel):
                 "kwh_price": kwh_val,         
                 "printer_watts": watts_val,   
                 "wear_per_hour": wear_val,    
-                "profit_margin": margin_val,  
+                "profit_margin": margin_val,
+                "printer_purchase_price": purchase_price_val,
+                "printer_lifespan_hours": lifespan_hours_val,
+                "depreciation_per_hour": depreciation_val,
                 "double_depth": self.var_double.get(),
                 "shelves": self.var_shelves.get(),
                 "logistics_order": self.var_logistics.get(),
@@ -1085,6 +1149,50 @@ class SettingsDialog(tk.Toplevel):
         ent_wear.insert(0, str(wear_val).replace('.', ',') if wear_val is not None else "")
         ent_wear.pack(fill="x", pady=(0, 2))
         ttk.Label(sf.inner, text="(Leer lassen für globalen Standard)", font=("Segoe UI", 8), foreground="gray").pack(anchor="w", pady=(0, 10))
+
+        ttk.Separator(sf.inner, orient="horizontal").pack(fill="x", pady=(2, 8))
+        ttk.Label(sf.inner, text="Abschreibung / AfA (optional):", font=FONT_BOLD).pack(anchor="w", pady=(2, 4))
+
+        frm_afa_row = ttk.Frame(sf.inner)
+        frm_afa_row.pack(fill="x", pady=(0, 4))
+        frm_afa_left = ttk.Frame(frm_afa_row)
+        frm_afa_left.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ttk.Label(frm_afa_left, text="Kaufpreis (€):").pack(anchor="w")
+        ent_p_price = ttk.Entry(frm_afa_left)
+        pp_val = existing_data.get("purchase_price")
+        ent_p_price.insert(0, str(pp_val).replace('.', ',') if pp_val not in (None, "") else "")
+        ent_p_price.pack(fill="x")
+
+        frm_afa_right = ttk.Frame(frm_afa_row)
+        frm_afa_right.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        ttk.Label(frm_afa_right, text="Nutzungsdauer (Std):").pack(anchor="w")
+        ent_p_life = ttk.Entry(frm_afa_right)
+        pl_val = existing_data.get("lifespan_hours")
+        ent_p_life.insert(0, str(pl_val).replace('.', ',') if pl_val not in (None, "") else "")
+        ent_p_life.pack(fill="x")
+
+        ttk.Label(sf.inner, text="Abschreibung (€/h):").pack(anchor="w", pady=(2, 2))
+        ent_dep = ttk.Entry(sf.inner)
+        dep_val = existing_data.get("depreciation_per_hour")
+        ent_dep.insert(0, str(dep_val).replace('.', ',') if dep_val not in (None, "") else "")
+        ent_dep.pack(fill="x", pady=(0, 2))
+        ttk.Label(sf.inner, text="(Leer = globaler Standard; wird aus Preis ÷ Std berechnet)", font=("Segoe UI", 8), foreground="gray").pack(anchor="w", pady=(0, 10))
+
+        def _auto_calc_printer_dep(event=None):
+            try:
+                p_s = ent_p_price.get().strip().replace(",", ".")
+                h_s = ent_p_life.get().strip().replace(",", ".")
+                if p_s and h_s:
+                    pv = float(p_s)
+                    hv = float(h_s)
+                    if pv > 0 and hv > 0:
+                        ent_dep.delete(0, tk.END)
+                        ent_dep.insert(0, f"{(pv / hv):.2f}".replace(".", ","))
+            except ValueError:
+                pass
+
+        ent_p_price.bind("<KeyRelease>", _auto_calc_printer_dep)
+        ent_p_life.bind("<KeyRelease>", _auto_calc_printer_dep)
         
         def save_printer():
             name = ent_name.get().strip() or "Drucker"
@@ -1121,6 +1229,35 @@ class SettingsDialog(tk.Toplevel):
                 except ValueError:
                     messagebox.showerror("Fehler", "Verschleiß muss eine Dezimalzahl sein.", parent=self)
                     return
+
+            pp_str = ent_p_price.get().strip().replace(',', '.')
+            pp_num = None
+            if pp_str:
+                try:
+                    pp_num = max(0.0, float(pp_str))
+                except ValueError:
+                    messagebox.showerror("Fehler", "Kaufpreis muss eine Zahl sein.", parent=self)
+                    return
+
+            pl_str = ent_p_life.get().strip().replace(',', '.')
+            pl_num = None
+            if pl_str:
+                try:
+                    pl_num = max(0.0, float(pl_str))
+                except ValueError:
+                    messagebox.showerror("Fehler", "Nutzungsdauer muss eine Zahl sein.", parent=self)
+                    return
+
+            dep_str = ent_dep.get().strip().replace(',', '.')
+            dep_num = None
+            if dep_str:
+                try:
+                    dep_num = max(0.0, float(dep_str))
+                except ValueError:
+                    messagebox.showerror("Fehler", "Abschreibung (€/h) muss eine Dezimalzahl sein.", parent=self)
+                    return
+            elif pp_num and pl_num and pl_num > 0:
+                dep_num = round(pp_num / pl_num, 4)
             
             sel_ams = [a for a, var in ams_vars.items() if var.get()] if p_type in ("bambu", "custom") else []
             
@@ -1136,7 +1273,10 @@ class SettingsDialog(tk.Toplevel):
                 "external_loc": ext_loc,
                 "use_mqtt": var_sync.get() if p_type == "bambu" else False,
                 "printer_watts": watts_val,
-                "wear_per_hour": wear_val
+                "wear_per_hour": wear_val,
+                "purchase_price": pp_num,
+                "lifespan_hours": pl_num,
+                "depreciation_per_hour": dep_num,
             }
             
             if edit_idx is not None:

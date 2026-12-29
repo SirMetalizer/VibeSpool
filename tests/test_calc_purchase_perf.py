@@ -335,7 +335,7 @@ def test_shopping_list_shows_refill_badge_and_handles_int_ids(tk_root):
 
 def test_manual_empty_weight_switches_dropdown_to_custom():
     app = MagicMock(spec=FilamentApp)
-    app.CUSTOM_SPOOL_OPTION = "— Eigenes Leergewicht —"
+    app.CUSTOM_SPOOL_OPTION = "— Eigenes —"
     app._empty_weight_sync_guard = False
     app.combo_spool = MagicMock()
     app.combo_spool.get.return_value = "1 - Bambu Lab (250g)"
@@ -343,8 +343,65 @@ def test_manual_empty_weight_switches_dropdown_to_custom():
 
     FilamentApp._on_manual_empty_weight_key(app)
 
-    app.combo_spool.set.assert_called_once_with("— Eigenes Leergewicht —")
+    app.combo_spool.set.assert_called_once_with("— Eigenes —")
     assert app.last_selected_spool_id == -1
     app._auto_update_gross_for_new_spool.assert_called_once()
     app.update_net_weight_display.assert_called_once()
+
+
+def test_auto_derive_empty_from_gross_on_new_spool(tk_root):
+    app = MagicMock(spec=FilamentApp)
+    app.CUSTOM_SPOOL_OPTION = "— Eigenes —"
+    app._auto_gross_guard = False
+    app._empty_weight_sync_guard = False
+    app._empty_auto_derived = False
+    app._is_new_spool_mode = lambda: True
+    app.get_selected_spool_id = lambda: -1
+    app.var_capacity = tk.StringVar(master=tk_root, value="1000")
+    app.var_gross = tk.StringVar(master=tk_root, value="1222")
+    app.var_custom_empty = tk.StringVar(master=tk_root, value="")
+    app._set_empty_weight_field = lambda val: FilamentApp._set_empty_weight_field(app, val)
+
+    FilamentApp._auto_derive_empty_from_gross(app)
+    assert app.var_custom_empty.get() == "222"
+    assert app._empty_auto_derived is True
+
+    # Editing gross live updates auto-derived empty weight
+    app.var_gross.set("1240")
+    FilamentApp._auto_derive_empty_from_gross(app)
+    assert app.var_custom_empty.get() == "240"
+
+    # Dropping below capacity clears auto-derived empty weight
+    app.var_gross.set("850")
+    FilamentApp._auto_derive_empty_from_gross(app)
+    assert app.var_custom_empty.get() == ""
+    assert app._empty_auto_derived is False
+
+
+def test_select_next_free_slot_auto_switches_from_lager_to_first_free_shelf():
+    app = MagicMock(spec=FilamentApp)
+    app.settings = {
+        "shelves": "REGAL|1|2",
+        "label_row": "Fach",
+        "label_col": "Slot",
+        "logistics_order": False,
+        "double_depth": False,
+    }
+    app.inventory = [
+        {"id": "1", "type": "REGAL", "loc_id": "Fach 1 - Slot 1"},
+    ]
+    app.combo_type = MagicMock()
+    app.combo_type.get.return_value = "LAGER"
+    app.combo_loc_id = MagicMock()
+    app.combo_loc_id.get.return_value = "-"
+    app.find_free_slots = lambda loc, count=1, start_slot=None: FilamentApp.find_free_slots(app, loc, count, start_slot)
+
+    FilamentApp.select_next_free_slot(app)
+
+    app.combo_type.set.assert_called_once_with("REGAL")
+    app.update_slot_dropdown.assert_called_once()
+    app.combo_loc_id.set.assert_called_once_with("Fach 1 - Slot 2")
+    app.show_custom_toast.assert_called_once()
+
+
 

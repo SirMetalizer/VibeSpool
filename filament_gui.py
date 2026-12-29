@@ -166,8 +166,9 @@ class FilamentApp:
         self._gross_manually_edited = False
         self._auto_gross_guard = False
         self._empty_weight_sync_guard = False
+        self._empty_auto_derived = False
         self._template_map = {}
-        self.CUSTOM_SPOOL_OPTION = "— Eigenes Leergewicht —"
+        self.CUSTOM_SPOOL_OPTION = "— Eigenes —"
 
         self.var_price, self.var_capacity, self.var_gross = tk.StringVar(value=""), tk.StringVar(value="1000"), tk.StringVar(value="")
         self.var_price.trace_add("write", lambda n, i, m: self.update_net_weight_display())
@@ -333,6 +334,8 @@ class FilamentApp:
         self.combo_template = ttk.Combobox(frm_tpl, state="readonly", font=("Segoe UI", 9))
         self.combo_template.pack(side="left", fill="x", expand=True)
         self.combo_template.bind("<<ComboboxSelected>>", self.apply_quick_template)
+        self.combo_template.bind("<ButtonPress-1>", self.hide_tip, add="+")
+        self.combo_template.bind("<FocusOut>", self.hide_tip, add="+")
         self.combo_template.bind("<Enter>", lambda e: self.show_tip(e, "Marke, Material, Spule, Kapazität, Preis & Temps aus vorhandener Spule übernehmen"))
         self.combo_template.bind("<Leave>", self.hide_tip)
 
@@ -519,6 +522,7 @@ class FilamentApp:
                 gross = float(gross_str)
                 if gross > cap:
                     self._gross_manually_edited = True
+                    self._empty_auto_derived = False
                     self.combo_spool.set(self.CUSTOM_SPOOL_OPTION)
                     self.last_selected_spool_id = -1
                     self._set_empty_weight_field(f"{(gross - cap):g}")
@@ -550,7 +554,7 @@ class FilamentApp:
         frm_gross = ttk.Frame(tab_basis)
         frm_gross.pack(fill="x", pady=2)
         
-        btn_full = ttk.Button(frm_gross, text="⚖️ Voll", width=6, command=self.set_gross_to_full)
+        btn_full = ttk.Button(frm_gross, text="⚖️ Voll", width=8, command=self.set_gross_to_full)
         btn_full.pack(side="left", padx=(0, 5))
         btn_full.bind("<Enter>", lambda e: self.show_tip(e, "Brutto automatisch auf 100% (Kapazität + Spule) setzen"))
         btn_full.bind("<Leave>", self.hide_tip)
@@ -582,7 +586,7 @@ class FilamentApp:
         self.combo_loc_id.pack(side="left", fill="x", expand=True)
         btn_free_slot = ttk.Button(frm_slot, text="📍 Frei", width=6, command=self.select_next_free_slot)
         btn_free_slot.pack(side="left", padx=(5, 0))
-        btn_free_slot.bind("<Enter>", lambda e: self.show_tip(e, "Nächsten freien Platz im gewählten Regal / AMS auswählen"))
+        btn_free_slot.bind("<Enter>", lambda e: self.show_tip(e, "Nächsten freien Regal-/AMS-Platz wählen\n(wechselt bei 'LAGER' automatisch ins erste Regal mit freiem Platz)"))
         btn_free_slot.bind("<Leave>", self.hide_tip)
         self.var_reorder = tk.BooleanVar(); ttk.Checkbutton(tab_basis, text="Auf Einkaufsliste setzen!", variable=self.var_reorder).pack(anchor="w", pady=(6, 4))
 
@@ -819,6 +823,7 @@ class FilamentApp:
         self.root.bind("<Control-z>", self.undo_last_action)
         self.root.bind("<Control-Z>", self.undo_last_action)
         self.root.bind("<F5>", lambda e: self.refresh_table())
+        self.root.bind("<ButtonPress>", lambda e: self.hide_tip(), add="+")
         
         def _on_mousewheel(e):
             self.tree.yview_scroll(int(-1*(e.delta/120)), "units")
@@ -1151,12 +1156,34 @@ class FilamentApp:
                 break
 
     def show_tip(self, event, text):
-        self.tip = tk.Toplevel(self.root); self.tip.wm_overrideredirect(True)
-        self.tip.wm_geometry(f"+{event.x_root+15}+{event.y_root+10}")
-        tk.Label(self.tip, text=text, bg="#FFFFE0", relief="solid", borderwidth=1, padx=5, pady=2).pack()
+        self.hide_tip()
+        try:
+            self.tip = tk.Toplevel(self.root)
+            self.tip.wm_overrideredirect(True)
+            self.tip.wm_geometry(f"+{event.x_root+15}+{event.y_root+10}")
+            lbl = tk.Label(self.tip, text=text, bg="#FFFFE0", fg="#000000", relief="solid", borderwidth=1, padx=6, pady=3, justify="left")
+            lbl.pack()
+            self.tip.bind("<Enter>", self.hide_tip)
+            self.tip.bind("<ButtonPress>", self.hide_tip)
+            self._tip_after_id = self.root.after(5000, self.hide_tip)
+        except Exception:
+            self.tip = None
 
     def hide_tip(self, event=None):
-        if hasattr(self, 'tip') and self.tip: self.tip.destroy()
+        after_id = getattr(self, "_tip_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._tip_after_id = None
+        tip = getattr(self, "tip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
 
     def open_paypal(self):
         webbrowser.open("https://paypal.me/florianfranck")
@@ -1704,9 +1731,10 @@ class FilamentApp:
             self._empty_weight_sync_guard = False
 
     def _on_manual_empty_weight_key(self, event=None):
-        """Tippt der Nutzer selbst eine Zahl ins g-Feld, wird automatisch auf 'Eigenes Leergewicht' umgeschaltet."""
+        """Tippt der Nutzer selbst eine Zahl ins g-Feld, wird automatisch auf 'Eigenes' umgeschaltet."""
         if getattr(self, "_empty_weight_sync_guard", False):
             return
+        self._empty_auto_derived = False
         if self.get_selected_spool_id() != -1:
             self.combo_spool.set(self.CUSTOM_SPOOL_OPTION)
             self.last_selected_spool_id = -1
@@ -1747,8 +1775,44 @@ class FilamentApp:
         has_sel = hasattr(self, "tree") and bool(self.tree.selection())
         return (not has_id) and (not has_sel)
 
+    def _auto_derive_empty_from_gross(self):
+        """
+        Wenn bei einer neuen Spule ohne gewählte Leerspule ein Brutto-Gewicht > Original-Inhalt
+        eingetippt wird (z. B. 1222g auf der Waage bei 1000g Inhalt), wird das Leergewicht (222g)
+        automatisch berechnet und im g-Feld angezeigt.
+        """
+        if getattr(self, "_auto_gross_guard", False) or getattr(self, "_empty_weight_sync_guard", False):
+            return
+        if not self._is_new_spool_mode():
+            return
+        if self.get_selected_spool_id() != -1:
+            return
+        current_empty = self.var_custom_empty.get().strip()
+        if current_empty and not getattr(self, "_empty_auto_derived", False):
+            return
+        try:
+            cap_str = self.var_capacity.get().strip().replace(",", ".")
+            gross_str = self.var_gross.get().strip().replace(",", ".")
+            if not cap_str or not gross_str:
+                if getattr(self, "_empty_auto_derived", False):
+                    self._empty_auto_derived = False
+                    self._set_empty_weight_field("")
+                return
+            cap = float(cap_str)
+            gross = float(gross_str)
+            if cap > 0 and gross > cap:
+                self._empty_auto_derived = True
+                self._set_empty_weight_field(f"{(gross - cap):g}")
+            elif getattr(self, "_empty_auto_derived", False):
+                self._empty_auto_derived = False
+                self._set_empty_weight_field("")
+        except (ValueError, TypeError):
+            pass
+
     def _mark_gross_manual(self, event=None):
         self._gross_manually_edited = bool(self.var_gross.get().strip())
+        self._auto_derive_empty_from_gross()
+        self.update_net_weight_display()
 
     def _auto_update_gross_for_new_spool(self):
         if getattr(self, "_auto_gross_guard", False):
@@ -1777,12 +1841,16 @@ class FilamentApp:
     def _on_capacity_or_empty_changed(self, *args):
         if getattr(self, "_empty_weight_sync_guard", False):
             return
-        self._auto_update_gross_for_new_spool()
+        if getattr(self, "_gross_manually_edited", False) and getattr(self, "_empty_auto_derived", False):
+            self._auto_derive_empty_from_gross()
+        else:
+            self._auto_update_gross_for_new_spool()
         self.update_net_weight_display()
 
     def on_spool_changed(self, event=None):
         new_spool_id = self.get_selected_spool_id()
         old_spool_id = getattr(self, 'last_selected_spool_id', -1)
+        self._empty_auto_derived = False
 
         if new_spool_id != -1:
             new_spool_obj = next((s for s in self.spools if s['id'] == new_spool_id), None)
@@ -1855,6 +1923,7 @@ class FilamentApp:
         self.combo_template.set(placeholder)
 
     def apply_quick_template(self, event=None):
+        self.hide_tip()
         sel = self.combo_template.get()
         tpl = self._template_map.get(sel)
         if not tpl:
@@ -1956,15 +2025,41 @@ class FilamentApp:
         return free[:max(1, int(count))]
 
     def select_next_free_slot(self):
+        self.hide_tip()
         loc = self.combo_type.get()
-        if loc in ("LAGER", "VERBRAUCHT", ""):
-            self.combo_loc_id.set("-")
+        shelves = parse_shelves_string(self.settings.get("shelves", "REGAL|4|8"))
+        shelf_names = [s["name"] for s in shelves]
+        is_slotted = bool(loc and (loc.startswith("AMS") or loc in shelf_names))
+
+        # Wenn noch "LAGER", "VERBRAUCHT" oder ein nicht-gerasterter Ort gewählt ist,
+        # automatisch das erste Regal mit einem freien Platz suchen und auswählen!
+        if not is_slotted:
+            for sh_name in shelf_names:
+                free = self.find_free_slots(sh_name, count=1)
+                if free:
+                    self.combo_type.set(sh_name)
+                    self.update_slot_dropdown()
+                    self.combo_loc_id.set(free[0])
+                    self.show_custom_toast("📍 Freier Platz gewählt", f"{sh_name} · {free[0]}\n(Zum Speichern auf 'Neu Hinzufügen' klicken)")
+                    return
+            self.show_custom_toast("📍 Alle Regale voll", "In keinem konfigurierten Regal ist aktuell ein freier Platz verfügbar.")
             return
-        free = self.find_free_slots(loc, count=1)
-        if free:
-            self.combo_loc_id.set(free[0])
-        else:
+
+        current_slot = self.combo_loc_id.get().strip()
+        free_slots = self.find_free_slots(loc, count=100)
+        if not free_slots:
             self.show_custom_toast("📍 Kein freier Platz", f"Alle Plätze in '{loc}' sind bereits belegt.")
+            return
+
+        # Falls der aktuell gewählte Platz bereits frei ist, bei erneutem Klick zum nächsten freien weiterblättern
+        if current_slot in free_slots and len(free_slots) > 1:
+            next_idx = (free_slots.index(current_slot) + 1) % len(free_slots)
+            chosen = free_slots[next_idx]
+        else:
+            chosen = free_slots[0]
+
+        self.combo_loc_id.set(chosen)
+        self.show_custom_toast("📍 Freier Platz gewählt", f"{loc} · {chosen}")
     
     def deduct_slicer(self):
         """Ersetzt das einfache Abziehen durch den smarten Manuellen Druck-Dialog."""
@@ -2045,7 +2140,16 @@ class FilamentApp:
                     p, c = float(price_str), float(cap_str)
                     if c > 0: val_str = f" | Wert: {(net / c) * p:.2f} €"
                 except: pass
-            self.lbl_net_weight.config(text=f"Netto: {int(net)} g{val_str}")
+            hint_str = ""
+            if spool_id == -1 and not custom_empty:
+                try:
+                    if float(gross_str) > 0:
+                        hint_str = " (kein Leergewicht)"
+                except Exception:
+                    pass
+            elif getattr(self, "_empty_auto_derived", False) and custom_empty:
+                hint_str = f" (Spule: {custom_empty}g auto)"
+            self.lbl_net_weight.config(text=f"Netto: {int(net)} g{hint_str}{val_str}")
         except: self.lbl_net_weight.config(text="Netto: 0 g | Wert: -")
 
     def open_settings(self, start_tab=0):
@@ -2543,7 +2647,12 @@ class FilamentApp:
             self.data_manager.save_inventory(self.inventory); self.broadcast_mqtt()
             self.update_template_dropdown()
             self.refresh_table()
+            if self.tree.exists(d['id']):
+                self.tree.see(d['id'])
             self.clear_inputs()
+            loc_disp = f"{d.get('type', '')} {d.get('loc_id', '')}".strip()
+            name_disp = " ".join(p for p in [d.get('brand', ''), d.get('material', ''), d.get('color', '')] if p).strip()
+            self.show_custom_toast("✅ Spule angelegt", f"#{d['id']} {name_disp}\nLagerort: {loc_disp}")
             return
 
         # --- Mehrfach-Anlage (qty > 1) ---
@@ -2591,6 +2700,8 @@ class FilamentApp:
         self.data_manager.save_inventory(self.inventory); self.broadcast_mqtt()
         self.update_template_dropdown()
         self.refresh_table()
+        if new_ids and self.tree.exists(new_ids[0]):
+            self.tree.see(new_ids[0])
         self.clear_inputs()
         extra_info = f" ({overflow_count}× ins LAGER verschoben, da Regal voll)" if overflow_count else ""
         self.show_custom_toast("➕ Mehrfach-Anlage", f"{qty} Spulen angelegt (#{new_ids[0]} – #{new_ids[-1]}){extra_info}.")
@@ -2646,6 +2757,10 @@ class FilamentApp:
         self.update_template_dropdown()
         self.refresh_table()
         self.tree.selection_set(str(d['id']))
+        if self.tree.exists(str(d['id'])):
+            self.tree.see(str(d['id']))
+        loc_disp = f"{d.get('type', '')} {d.get('loc_id', '')}".strip()
+        self.show_custom_toast("💾 Änderungen gespeichert", f"Spule #{d['id']} aktualisiert ({loc_disp}).")
 
     def delete_filament(self):
         sel = self.tree.selection()
@@ -2711,11 +2826,13 @@ class FilamentApp:
         self.var_is_refill.set(i.get('is_refill', False))
         self.last_selected_type = self.combo_type.get()
         self._gross_manually_edited = True
+        self._empty_auto_derived = False
         self._update_drying_status_label(i)
     
     def clear_inputs(self, deselect=True):
         self.last_selected_spool_id = -1
         self._gross_manually_edited = False
+        self._empty_auto_derived = False
         self._auto_gross_guard = True
         try:
             self._set_empty_weight_field("")

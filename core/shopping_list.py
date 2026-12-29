@@ -48,7 +48,7 @@ class ShoppingListDialog(tk.Toplevel):
         self.tree.heading("status", text="Status")
         self.tree.column("mat", width=50)
         self.tree.column("price", width=60)
-        self.tree.column("status", width=100)
+        self.tree.column("status", width=155)
         
         scroll = ttk.Scrollbar(frm_list, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -65,12 +65,15 @@ class ShoppingListDialog(tk.Toplevel):
                 if i.get('price'):
                     try: pr = f"{float(str(i['price']).replace(',','.')):.2f} €"
                     except: pr = str(i['price'])
-                self.tree.insert("", "end", iid=str(i['id']), values=(i.get('brand',''), i.get('color',''), i.get('material',''), i.get('supplier',''), i.get('sku',''), pr, "MUSS KAUFEN" if i.get('reorder') else "Leer"))
+                base_status = "MUSS KAUFEN" if i.get('reorder') else "Leer"
+                if i.get('is_refill'):
+                    base_status += " (🔄 Refill)"
+                self.tree.insert("", "end", iid=str(i['id']), values=(i.get('brand',''), i.get('color',''), i.get('material',''), i.get('supplier',''), i.get('sku',''), pr, base_status))
 
     def open_shop_link(self):
         sel = self.tree.selection()
         if not sel: return messagebox.showinfo("Info", "Bitte ein Filament auswählen.", parent=self)
-        item = next((x for x in self.inventory if x['id'] == str(sel[0])), None)
+        item = next((x for x in self.inventory if str(x.get('id')) == str(sel[0])), None)
         if not item or not item.get('link'): return messagebox.showinfo("Info", "Für dieses Filament ist leider kein Link hinterlegt.", parent=self)
         
         url = item['link'].strip()
@@ -91,10 +94,10 @@ class ShoppingListDialog(tk.Toplevel):
         if not filepath: return
         try:
             with open(filepath, 'w', newline='', encoding='utf-8') as f:
-                csv.writer(f, delimiter=';').writerow(["Marke", "Farbe", "Material", "Lieferant", "SKU", "Preis", "Status", "Link"])
+                csv.writer(f, delimiter=';').writerow(["Marke", "Farbe", "Material", "Refill", "Lieferant", "SKU", "Preis", "Status", "Link"])
                 for i in self.inventory:
                     if i.get('reorder') or i.get('type') == 'VERBRAUCHT': 
-                        csv.writer(f, delimiter=';').writerow([i.get('brand',''), i.get('color',''), i.get('material',''), i.get('supplier',''), i.get('sku',''), i.get('price',''), "MUSS KAUFEN" if i.get('reorder') else "Leer", i.get('link','')])
+                        csv.writer(f, delimiter=';').writerow([i.get('brand',''), i.get('color',''), i.get('material',''), "Ja" if i.get('is_refill') else "Nein", i.get('supplier',''), i.get('sku',''), i.get('price',''), "MUSS KAUFEN" if i.get('reorder') else "Leer", i.get('link','')])
             messagebox.showinfo("Exportiert", "Liste erfolgreich gespeichert!", parent=self)
         except Exception as e: messagebox.showerror("Fehler", f"Export fehlgeschlagen: {e}", parent=self)
 

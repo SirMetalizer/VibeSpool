@@ -7,7 +7,7 @@ from core.spool_presets import SPOOL_PRESETS
 from core.constants import DEFAULT_SETTINGS, FONT_BOLD, FONT_MAIN, COLOR_ACCENT
 
 class SpoolManager(tk.Toplevel):
-    def __init__(self, parent, data_manager, on_close_callback, app_instance=None):
+    def __init__(self, parent, data_manager, on_close_callback, app_instance=None, prefill_name="", prefill_weight=""):
         super().__init__(parent)
         self.data_manager = data_manager
         self.on_close_callback = on_close_callback
@@ -63,6 +63,11 @@ class SpoolManager(tk.Toplevel):
         ttk.Button(frm_btns, text="Löschen", command=self.delete_spool).pack(side="left", padx=5)
         ttk.Button(frm_btns, text="📋 Vorlagen", command=self.import_preset).pack(side="left", padx=5)
         
+        if prefill_name:
+            self.ent_name.insert(0, str(prefill_name))
+        if prefill_weight:
+            self.ent_weight.insert(0, str(prefill_weight))
+
         self.refresh_list()
     
     def import_preset(self):
@@ -99,7 +104,7 @@ class SpoolManager(tk.Toplevel):
         var_search.trace_add("write", filter_list)
         filter_list()
 
-        def do_import():
+        def do_import(save_immediately=False):
             sel = lb.curselection()
             if not sel: return
             p = self.filtered_presets[sel[0]] 
@@ -108,8 +113,15 @@ class SpoolManager(tk.Toplevel):
             self.ent_weight.delete(0, tk.END)
             self.ent_weight.insert(0, str(p['weight']))
             win.destroy()
+            if save_immediately:
+                self.add_spool()
 
-        ttk.Button(win, text="Übernehmen", command=do_import, style="Accent.TButton").pack(pady=10, fill="x", padx=20)
+        lb.bind("<Double-1>", lambda e: do_import(save_immediately=True))
+
+        frm_preset_btns = ttk.Frame(win)
+        frm_preset_btns.pack(fill="x", padx=20, pady=10)
+        ttk.Button(frm_preset_btns, text="➕ Direkt anlegen", command=lambda: do_import(save_immediately=True), style="Accent.TButton").pack(side="left", fill="x", expand=True, padx=(0, 5))
+        ttk.Button(frm_preset_btns, text="Nur ins Formular", command=lambda: do_import(save_immediately=False)).pack(side="left", fill="x", expand=True)
         ent_search.focus_set()
 
     def refresh_list(self):
@@ -152,7 +164,7 @@ class SpoolManager(tk.Toplevel):
         try:
             weight = int(float(self.ent_weight.get().strip().replace(',', '.')))
             for s in self.spools:
-                if s['id'] == str(sel[0]): 
+                if str(s['id']) == str(sel[0]): 
                     s['name'] = self.ent_name.get().strip()
                     s['weight'] = weight
             self.data_manager.save_spools(self.spools)

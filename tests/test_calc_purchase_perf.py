@@ -279,3 +279,72 @@ def test_get_colors_from_text_cache_returns_fresh_copy():
     c2 = get_colors_from_text("Red / Blue")
     assert len(c2) == 2
     assert c2 != c1
+
+
+# --- 5. Spulen-UX, Leergewicht-Sync, Refill & SpoolManager-Fix ---
+
+def test_spool_manager_update_spool_works_with_int_ids(tk_root):
+    from core.spool_manager import SpoolManager
+
+    dm = MagicMock()
+    spools = [{"id": 1, "name": "Bambu Lab", "weight": 250}]
+    dm.load_all.return_value = ([], {}, spools)
+    on_close_cb = MagicMock()
+
+    mgr = SpoolManager(tk_root, dm, on_close_cb, prefill_name="Custom", prefill_weight="210")
+    assert mgr.ent_name.get() == "Custom"
+    assert mgr.ent_weight.get() == "210"
+
+    mgr.tree.selection_set("1")
+    mgr.on_select(None)
+    mgr.ent_name.delete(0, tk.END)
+    mgr.ent_name.insert(0, "Bambu Lab Reusable")
+    mgr.ent_weight.delete(0, tk.END)
+    mgr.ent_weight.insert(0, "245")
+    mgr.update_spool()
+
+    assert spools[0]["name"] == "Bambu Lab Reusable"
+    assert spools[0]["weight"] == 245
+    dm.save_spools.assert_called()
+    mgr.destroy()
+
+
+def test_shopping_list_shows_refill_badge_and_handles_int_ids(tk_root):
+    from core.shopping_list import ShoppingListDialog
+
+    app = MagicMock()
+    app.settings = {"use_affiliate": False}
+    inventory = [
+        {"id": 7, "brand": "Bambu", "color": "Black", "material": "PLA", "reorder": True, "is_refill": True, "price": "19.99", "link": "https://example.com"},
+        {"id": 8, "brand": "eSun", "color": "White", "material": "PETG", "reorder": True, "is_refill": False, "price": "22.00"},
+    ]
+
+    dlg = ShoppingListDialog(tk_root, inventory, app)
+    vals_refill = dlg.tree.item("7", "values")
+    vals_normal = dlg.tree.item("8", "values")
+    assert "Refill" in vals_refill[-1]
+    assert "Refill" not in vals_normal[-1]
+
+    dlg.tree.selection_set("7")
+    with patch("core.shopping_list.webbrowser.open") as mock_open:
+        dlg.open_shop_link()
+        mock_open.assert_called_once_with("https://example.com")
+
+    dlg.destroy()
+
+
+def test_manual_empty_weight_switches_dropdown_to_custom():
+    app = MagicMock(spec=FilamentApp)
+    app.CUSTOM_SPOOL_OPTION = "— Eigenes Leergewicht —"
+    app._empty_weight_sync_guard = False
+    app.combo_spool = MagicMock()
+    app.combo_spool.get.return_value = "1 - Bambu Lab (250g)"
+    app.get_selected_spool_id = lambda: FilamentApp.get_selected_spool_id(app)
+
+    FilamentApp._on_manual_empty_weight_key(app)
+
+    app.combo_spool.set.assert_called_once_with("— Eigenes Leergewicht —")
+    assert app.last_selected_spool_id == -1
+    app._auto_update_gross_for_new_spool.assert_called_once()
+    app.update_net_weight_display.assert_called_once()
+

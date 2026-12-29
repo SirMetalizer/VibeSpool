@@ -165,7 +165,9 @@ class FilamentApp:
 
         self._gross_manually_edited = False
         self._auto_gross_guard = False
+        self._empty_weight_sync_guard = False
         self._template_map = {}
+        self.CUSTOM_SPOOL_OPTION = "— Eigenes Leergewicht —"
 
         self.var_price, self.var_capacity, self.var_gross = tk.StringVar(value=""), tk.StringVar(value="1000"), tk.StringVar(value="")
         self.var_price.trace_add("write", lambda n, i, m: self.update_net_weight_display())
@@ -468,10 +470,19 @@ class FilamentApp:
         
         frm_spool_header = ttk.Frame(tab_basis)
         frm_spool_header.pack(fill="x", pady=(5,0))
-        ttk.Label(frm_spool_header, text="Spule / Leergewicht:").pack(side="left")
+        ttk.Label(frm_spool_header, text="Leerspule & Leergewicht:").pack(side="left")
         
         self.var_is_refill = tk.BooleanVar(value=False)
-        ttk.Checkbutton(frm_spool_header, text="🔄 Refill", variable=self.var_is_refill).pack(side="right")
+        chk_refill = ttk.Checkbutton(frm_spool_header, text="🔄 Refill", variable=self.var_is_refill)
+        chk_refill.pack(side="right")
+        chk_refill.bind(
+            "<Enter>",
+            lambda e: self.show_tip(
+                e,
+                "Nachfüll-Spule (Refill):\n• Schaltet die automatische Spulen-Wahl per Marke ab,\n  damit du deine genutzte Mehrweg-Spule frei wählen kannst.\n• Kennzeichnet das Filament in der Einkaufsliste als '🔄 Refill'.",
+            ),
+        )
+        chk_refill.bind("<Leave>", self.hide_tip)
 
         frm_spool = ttk.Frame(tab_basis)
         frm_spool.pack(fill="x", pady=2)
@@ -480,26 +491,52 @@ class FilamentApp:
         self.combo_spool.pack(side="left", fill="x", expand=True)
         
         self.var_custom_empty = tk.StringVar(value="")
-        self.entry_custom_empty = ttk.Entry(frm_spool, textvariable=self.var_custom_empty, width=6, font=FONT_BOLD)
-        self.entry_custom_empty.pack(side="left", padx=(5, 2))
+        self.entry_custom_empty = ttk.Entry(frm_spool, textvariable=self.var_custom_empty, width=5, font=FONT_BOLD)
+        self.entry_custom_empty.pack(side="left", padx=(4, 2))
+        self.entry_custom_empty.bind("<KeyRelease>", self._on_manual_empty_weight_key)
+        self.entry_custom_empty.bind(
+            "<Enter>",
+            lambda e: self.show_tip(
+                e,
+                "Leergewicht der Spule in Gramm.\nZeigt das Gewicht der gewählten Spule – tippst du hier eine eigene Zahl ein, wird sie sofort als individuelles Leergewicht übernommen.",
+            ),
+        )
+        self.entry_custom_empty.bind("<Leave>", self.hide_tip)
         ttk.Label(frm_spool, text="g").pack(side="left")
         
         def calc_custom_empty():
             try:
-                cap = float(self.var_capacity.get().replace(",", "."))
-                gross = float(self.var_gross.get().replace(",", "."))
+                cap_str = self.var_capacity.get().strip().replace(",", ".")
+                gross_str = self.var_gross.get().strip().replace(",", ".")
+                if not cap_str or not gross_str:
+                    messagebox.showinfo(
+                        "Leergewicht errechnen",
+                        "So geht's:\n1. Neue, volle Spule wiegen und Gewicht unter 'Brutto (g)' eintragen.\n2. Original-Inhalt (z. B. 1000g) prüfen.\n3. Auf 🧮 klicken → Leergewicht = Brutto minus Netto.",
+                        parent=self.root,
+                    )
+                    return
+                cap = float(cap_str)
+                gross = float(gross_str)
                 if gross > cap:
-                    self.combo_spool.current(0)
-                    self.var_custom_empty.set(f"{(gross - cap):g}")
+                    self._gross_manually_edited = True
+                    self.combo_spool.set(self.CUSTOM_SPOOL_OPTION)
+                    self.last_selected_spool_id = -1
+                    self._set_empty_weight_field(f"{(gross - cap):g}")
                     self.update_net_weight_display()
                 else:
-                    messagebox.showinfo("Info", "Brutto muss größer als Netto-Inhalt sein!", parent=self.root)
-            except: pass
+                    messagebox.showinfo("Info", "Brutto muss größer als Original-Inhalt (Netto) sein!", parent=self.root)
+            except ValueError:
+                messagebox.showinfo("Info", "Bitte gültige Zahlen für Original-Inhalt und Brutto eingeben.", parent=self.root)
 
         btn_auto_empty = ttk.Button(frm_spool, text="🧮", width=3, command=calc_custom_empty)
-        btn_auto_empty.pack(side="left", padx=(5, 0))
-        btn_auto_empty.bind("<Enter>", lambda e: self.show_tip(e, "Leergewicht (Brutto minus Netto) für einmalige Spulen berechnen"))
+        btn_auto_empty.pack(side="left", padx=(4, 0))
+        btn_auto_empty.bind("<Enter>", lambda e: self.show_tip(e, "Leergewicht aus neuer, voller Spule errechnen (Brutto minus Netto)"))
         btn_auto_empty.bind("<Leave>", self.hide_tip)
+
+        btn_quick_spool = ttk.Button(frm_spool, text="➕", width=3, command=self.open_quick_spool_manager)
+        btn_quick_spool.pack(side="left", padx=(2, 0))
+        btn_quick_spool.bind("<Enter>", lambda e: self.show_tip(e, "Leerspulen-Datenbank & 250+ Vorlagen öffnen (übernimmt ggf. Marke & eigenes Gewicht)"))
+        btn_quick_spool.bind("<Leave>", self.hide_tip)
         
         self.last_selected_spool_id = -1
         self.combo_spool.bind("<<ComboboxSelected>>", self.on_spool_changed)
@@ -1103,8 +1140,8 @@ class FilamentApp:
         
         # Suche nach einer Spule, die ähnlich heißt wie die Marke
         for val in self.combo_spool['values']:
-            if val == "-": continue
-            spool_name = val.split(" - ", 1)[1].lower()
+            if val in ("-", self.CUSTOM_SPOOL_OPTION) or " - " not in val: continue
+            spool_name = re.sub(r'\s*\(\d+(?:[.,]\d+)?g\)\s*$', '', val.split(" - ", 1)[1]).lower()
             
             # Treffer! (z.B. "Bambu" steckt in "Bambu Lab Reusable Spool")
             if brand in spool_name or spool_name in brand:
@@ -1628,22 +1665,72 @@ class FilamentApp:
         locs.extend(["LAGER", "VERBRAUCHT"]); return locs
     def update_locations_dropdown(self): self.combo_type['values'] = self.get_dynamic_locations()
     def update_spool_dropdown(self):
+        prev_id = self.get_selected_spool_id() if hasattr(self, "combo_spool") else -1
         _, _, self.spools = self.data_manager.load_all(DEFAULT_SETTINGS) # type: ignore
         
-        # NEU: Spulen alphabetisch (case-insensitive) sortieren!
+        # NEU: Spulen alphabetisch (case-insensitive) sortieren und Gewicht direkt anzeigen!
         sorted_spools = sorted(self.spools, key=lambda s: s['name'].lower())
         
-        # Format "ID - Name" beibehalten, aber aus der sortierten Liste generieren
-        values = ["-"] + [f"{s['id']} - {s['name']}" for s in sorted_spools]
+        # Format "ID - Name (XXXg)" für maximale Transparenz
+        values = [self.CUSTOM_SPOOL_OPTION] + [f"{s['id']} - {s['name']} ({s['weight']}g)" for s in sorted_spools]
         
-        curr = self.combo_spool.get()
         self.combo_spool['values'] = values
         
-        if curr not in values: 
+        if prev_id != -1:
+            matched = next((v for v in values if v.startswith(f"{prev_id} -")), None)
+            if matched:
+                self.combo_spool.set(matched)
+                sp = next((s for s in self.spools if s['id'] == prev_id), None)
+                if sp:
+                    self._set_empty_weight_field(f"{sp['weight']:g}")
+                return
+        if self.combo_spool.get() not in values:
             self.combo_spool.current(0)
+
     def get_selected_spool_id(self):
-        try: return -1 if self.combo_spool.get() == "-" else int(self.combo_spool.get().split(" - ")[0])
-        except: return -1
+        try:
+            val = self.combo_spool.get()
+            if not val or val in ("-", self.CUSTOM_SPOOL_OPTION) or " - " not in val:
+                return -1
+            return int(val.split(" - ")[0])
+        except Exception:
+            return -1
+
+    def _set_empty_weight_field(self, value_str):
+        self._empty_weight_sync_guard = True
+        try:
+            self.var_custom_empty.set(value_str)
+        finally:
+            self._empty_weight_sync_guard = False
+
+    def _on_manual_empty_weight_key(self, event=None):
+        """Tippt der Nutzer selbst eine Zahl ins g-Feld, wird automatisch auf 'Eigenes Leergewicht' umgeschaltet."""
+        if getattr(self, "_empty_weight_sync_guard", False):
+            return
+        if self.get_selected_spool_id() != -1:
+            self.combo_spool.set(self.CUSTOM_SPOOL_OPTION)
+            self.last_selected_spool_id = -1
+        self._auto_update_gross_for_new_spool()
+        self.update_net_weight_display()
+
+    def open_quick_spool_manager(self):
+        prefill_name = ""
+        prefill_weight = ""
+        if self.get_selected_spool_id() == -1:
+            w_str = self.var_custom_empty.get().strip()
+            if w_str:
+                prefill_weight = w_str
+                brand = self.entry_brand.get().strip()
+                if brand:
+                    prefill_name = f"{brand} Spule"
+        SpoolManager(
+            self.root,
+            self.data_manager,
+            self.update_spool_dropdown,
+            self,
+            prefill_name=prefill_name,
+            prefill_weight=prefill_weight,
+        )
     def _get_current_empty_weight(self):
         spool_id = self.get_selected_spool_id()
         if spool_id != -1:
@@ -1688,13 +1775,21 @@ class FilamentApp:
             self._auto_gross_guard = False
 
     def _on_capacity_or_empty_changed(self, *args):
+        if getattr(self, "_empty_weight_sync_guard", False):
+            return
         self._auto_update_gross_for_new_spool()
         self.update_net_weight_display()
 
     def on_spool_changed(self, event=None):
         new_spool_id = self.get_selected_spool_id()
-        if new_spool_id != -1: self.var_custom_empty.set("")
         old_spool_id = getattr(self, 'last_selected_spool_id', -1)
+
+        if new_spool_id != -1:
+            new_spool_obj = next((s for s in self.spools if s['id'] == new_spool_id), None)
+            self._set_empty_weight_field(f"{new_spool_obj['weight']:g}" if new_spool_obj else "")
+        elif old_spool_id != -1:
+            # Wechsel von gespeicherter Spule auf "Eigenes Leergewicht": Feld leeren für freie Eingabe
+            self._set_empty_weight_field("")
 
         if new_spool_id != old_spool_id:
             if self._is_new_spool_mode() and (not self._gross_manually_edited or not self.var_gross.get().strip()):
@@ -1788,9 +1883,12 @@ class FilamentApp:
         self.last_selected_spool_id = self.get_selected_spool_id()
 
         if sp_id == -1 and tpl.get("empty_weight") is not None:
-            self.var_custom_empty.set(f"{tpl['empty_weight']:g}")
+            self._set_empty_weight_field(f"{tpl['empty_weight']:g}")
+        elif matched_sp:
+            sp_obj = next((s for s in self.spools if s['id'] == self.last_selected_spool_id), None)
+            self._set_empty_weight_field(f"{sp_obj['weight']:g}" if sp_obj else "")
         else:
-            self.var_custom_empty.set("")
+            self._set_empty_weight_field("")
 
         self.var_capacity.set(str(tpl.get("capacity", 1000)))
         self.var_price.set(str(tpl.get("price", "")))
@@ -2340,8 +2438,8 @@ class FilamentApp:
                 gross_val = 0.0
                 self.var_gross.set("0")
             elif not gross_str:
-                sp = next((s for s in self.spools if s['id'] == spool_id), None)
-                gross_val = float(cap + (sp['weight'] if sp else 0))
+                empty_w = self._get_current_empty_weight()
+                gross_val = float(cap + empty_w)
                 self.var_gross.set(f"{gross_val:g}")
             else:
                 gross_val = float(gross_str)
@@ -2591,15 +2689,23 @@ class FilamentApp:
         self.entry_flow.insert(0, i.get('flow', '')); 
         self.entry_pa.insert(0, i.get('pa', '')); 
         self.var_reorder.set(i.get('reorder', False))
+        matched_spool_val = False
+        sp_id_val = i.get('spool_id', -1)
         for val in self.combo_spool['values']:
-            if val.startswith(f"{i.get('spool_id', -1)} -"): self.combo_spool.set(val); break
-            
-        if i.get('empty_weight') is not None:
-            self.var_custom_empty.set(f"{i['empty_weight']:g}")
+            if val.startswith(f"{sp_id_val} -"):
+                self.combo_spool.set(val)
+                matched_spool_val = True
+                break
+        if not matched_spool_val:
+            self.combo_spool.current(0)
+
+        if sp_id_val == -1 and i.get('empty_weight') is not None:
+            self._set_empty_weight_field(f"{i['empty_weight']:g}")
+        elif matched_spool_val:
+            sp_obj = next((s for s in self.spools if s['id'] == sp_id_val), None)
+            self._set_empty_weight_field(f"{sp_obj['weight']:g}" if sp_obj else "")
         else:
-            self.var_custom_empty.set("")
-        for val in self.combo_spool['values']:
-            if val.startswith(f"{i.get('spool_id', -1)} -"): self.combo_spool.set(val); break
+            self._set_empty_weight_field("")
         self.var_capacity.set(str(i.get('capacity', 1000))); gross = str(i.get('weight_gross', '0')).replace(',', '.'); float_g = float(gross) if gross else 0; self.var_gross.set(str(float_g).rstrip('0').rstrip('.') if float_g > 0 else "0"); self.var_price.set(str(i.get('price', ''))); self.update_net_weight_display(); 
         self.entry_supplier.insert(0, i.get('supplier', '')); self.entry_sku.insert(0, i.get('sku', '')); self.entry_purchase_date.insert(0, i.get('purchase_date', '')); self.entry_link.insert(0, i.get('link', '')); self.entry_temp_n.insert(0, i.get('temp_n', '')); self.entry_temp_b.insert(0, i.get('temp_b', '')); self.entry_note.insert(0, i.get('note', '')); self.entry_barcode.insert(0, i.get('barcode', ''));
         self.var_is_refill.set(i.get('is_refill', False))
@@ -2612,7 +2718,7 @@ class FilamentApp:
         self._gross_manually_edited = False
         self._auto_gross_guard = True
         try:
-            self.var_custom_empty.set("")
+            self._set_empty_weight_field("")
             for e in [self.entry_id, self.entry_rfid, self.entry_brand, self.entry_flow, self.entry_pa, self.entry_supplier, self.entry_sku, self.entry_purchase_date, self.entry_link, self.entry_temp_n, self.entry_temp_b, self.entry_note, self.entry_barcode]: 
                 e.delete(0, tk.END)
             self.var_capacity.set("1000")

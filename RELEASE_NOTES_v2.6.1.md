@@ -21,11 +21,13 @@ Mit **VibeSpool v2.6.1** wird die Kostenkalkulation noch realistischer, die Spul
 * **Spalte in der Hauptübersicht:** Neue Spalte **`Kaufdatum`** direkt in der Filament-Tabelle (per Rechtsklick auf den Tabellenkopf frei ein-/ausblendbar) mit chronologischer Sortierung für sowohl `TT.MM.JJJJ` als auch `JJJJ-MM-TT`.
 * **PDF-Bestandsexport:** `Kaufdatum` ist ab sofort auch als Spalte im PDF-Export auswählbar.
 
-### 4. ⚡ Vereinfachtes Anlegen neuer Filamente
+### 4. ⚡ Vereinfachtes Anlegen neuer Filamente & klares Spulen-/Leergewicht-/Refill-Konzept
 * **⚡ Schnell-Vorlage (`Vorlage`):** Übernimmt Marke, Material, Effekt, Leerspule, Kapazität, Preis, Lieferant, Shop-Link und Temperaturen per Klick aus einer vorhandenen Spule im Bestand und setzt den Fokus direkt ins Farbfeld.
-* **⚖️ Automatisches Brutto-Vollgewicht:** Beim Anlegen einer neuen Spule wird `Brutto = Kapazität + Leergewicht` automatisch berechnet, sobald Leerspule oder Kapazität gewählt werden – manuell eingetippte Waagenwerte werden dabei niemals überschrieben. Der Button `⚖️ Voll` berücksichtigt nun auch individuelle Einweg-Leergewichte.
-* **📍 Nächster freier Platz:** Neuer **`📍 Frei`**-Button neben *Slot / Nr.* springt automatisch auf den nächsten freien Platz im gewählten Regal oder AMS.
-* **Stückzahl-Anlage (`1–20`):** Neue kompakte Stückzahl-Spinbox direkt neben *Neu Hinzufügen* legt mehrere identische Spulen auf einmal mit fortlaufenden IDs und aufeinanderfolgenden freien Regalplätzen (inkl. gemeinsamem Undo-Schritt) an.
+* **🧵 Transparente Leerspule & Leergewicht:** Das Spulen-Dropdown zeigt das Leergewicht jetzt direkt an (z. B. `1 - Bambu Lab (Reusable) (250g)`), und das Feld daneben zeigt immer exakt das aktive Leergewicht in Gramm. Tippst du eine eigene Zahl ein, springt das Dropdown automatisch auf `— Eigenes Leergewicht —`, sodass dein Wert sofort zählt und nie wieder ignoriert wird.
+* **➕ Direktzugang zu 250+ Spulen-Vorlagen & Bugfix:** Der neue `➕`-Button neben dem Leergewicht öffnet direkt die Spulen-Datenbank (inkl. Übernahme von Marke & eigenem Gewicht). Im Vorlagen-Picker lassen sich Spulen jetzt per Doppelklick oder `➕ Direkt anlegen` in einem Schritt speichern, und der Bug beim Bearbeiten bestehender Leerspulen (`Speichern`) wurde behoben.
+* **🔄 Verständliches Refill-Handling:** Klarer Tooltip an `🔄 Refill` sowie automatische Kennzeichnung als `(🔄 Refill)` in der Einkaufsliste (und im CSV-Export), damit beim Nachkaufen sofort klar ist, dass ein Refill reicht.
+* **⚖️ Automatisches Brutto-Vollgewicht & abgesicherter `🧮`-Rechner:** Beim Anlegen einer neuen Spule wird `Brutto = Kapazität + Leergewicht` automatisch berechnet, ohne manuell eingetippte Waagenwerte zu überschreiben. Der Button `⚖️ Voll` und das Speichern bei leerem Brutto berücksichtigen jetzt auch eigene Leergewichte korrekt, und `🧮` (*Leergewicht aus neuer, voller Spule errechnen*) ist sauber gegen Überschreiben abgesichert.
+* **📍 Nächster freier Platz & Stückzahl-Anlage (`1–20`):** Neuer **`📍 Frei`**-Button neben *Slot / Nr.* springt auf den nächsten freien Regal-/AMS-Platz; die kompakte Stückzahl-Spinbox neben *Neu Hinzufügen* legt mehrere identische Spulen auf fortlaufende IDs und freie Plätze in einem Schritt an.
 
 ### 5. 🚀 Performance-Optimierungen
 * **Schnelleres Tabellen-Rendering & Sortieren:** O(1)-Lookup-Map für Spulen-Leergewichte, `@lru_cache` für Farb-Parsing (`get_colors_from_text`), Single-Pass-Berechnung für Tabelle & Statusleiste sowie gecachte Treeview-Tag-Konfiguration.

@@ -39,17 +39,31 @@ def check_for_updates(github_repo, current_version):
         logger.debug("Update-Prüfung fehlgeschlagen: %s", e)
     return None
 
-def get_latest_exe_asset(github_repo):
+def get_latest_exe_asset(github_repo, prefer_installer=True):
     try:
         url = f"https://api.github.com/repos/{github_repo}/releases/latest"
         req = urllib.request.Request(url, headers={'User-Agent': 'VibeSpool-App'})
         with urllib.request.urlopen(req, timeout=5) as response:
             data = json.loads(response.read().decode('utf-8'))
             assets = data.get("assets", [])
-            for asset in assets:
-                name = asset.get("name", "")
-                if name.endswith(".exe"):
-                    return name, asset.get("browser_download_url")
+            exe_assets = [
+                (a.get("name", ""), a.get("browser_download_url"))
+                for a in assets
+                if a.get("name", "").lower().endswith(".exe") and a.get("browser_download_url")
+            ]
+            if not exe_assets:
+                return None, None
+            if prefer_installer:
+                for name, dl_url in exe_assets:
+                    low = name.lower()
+                    if "setup" in low or "installer" in low:
+                        return name, dl_url
+            else:
+                for name, dl_url in exe_assets:
+                    low = name.lower()
+                    if "setup" not in low and "installer" not in low:
+                        return name, dl_url
+            return exe_assets[0]
     except Exception as e:
         logger.debug("Release-Asset-Abfrage fehlgeschlagen: %s", e)
     return None, None

@@ -25,7 +25,12 @@ def start_auto_update(app, latest_version):
         )
         return
 
-    asset_name, asset_url = get_latest_exe_asset(GITHUB_REPO)
+    exe_dir_detect = os.path.dirname(sys.executable)
+    is_installed = (
+        os.path.exists(os.path.join(exe_dir_detect, "unins000.exe"))
+        or os.path.isdir(os.path.join(exe_dir_detect, "_internal"))
+    )
+    asset_name, asset_url = get_latest_exe_asset(GITHUB_REPO, prefer_installer=is_installed)
     if not asset_url:
         messagebox.showwarning(
             "Auto-Update",

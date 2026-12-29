@@ -15,6 +15,7 @@ htmlcov/
 # Build & Packaging
 build/
 dist/
+dist_onedir/
 *.spec
 update.bat
 VibeSpool_new.exe

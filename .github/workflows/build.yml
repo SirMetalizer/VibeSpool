@@ -59,10 +59,13 @@ jobs:
         python -m pip install --no-cache-dir -r requirements-dev.txt
         python -c "from PIL import Image, _imaging; assert Image.__version__ == _imaging.PILLOW_VERSION, f'Mismatch: {Image.__version__} != {_imaging.PILLOW_VERSION}'; print('Verified Pillow:', Image.__version__, 'Core:', _imaging.PILLOW_VERSION)"
 
-    - name: EXE bauen (Windows)
+    - name: EXE bauen (Windows - onedir fuer Setup + portable onefile)
       if: matrix.os == 'windows-latest'
-      # FIX: Alle Bilder (.png, .ico) aus dem core Ordner werden jetzt mit eingepackt!
-      run: pyinstaller --clean --noconsole --windowed --onefile --hidden-import cv2 --hidden-import pystray --collect-all PIL --collect-all pyzbar --icon="core/vibespool-icon.ico" --add-data "core/*.ico;core" --add-data "core/*.png;core" --name "VibeSpool_Win" filament_gui.py
+      # FIX: Setup nutzt --onedir (kein %TEMP%\_MEI... Entpacken -> kein 'Failed to load Python DLL' mehr, 3-5x schnellerer Start!)
+      # Zusaetzlich bleibt eine portable --onefile EXE im Release erhalten.
+      run: |
+        pyinstaller --clean --noconsole --windowed --onedir --distpath dist_onedir --hidden-import cv2 --hidden-import pystray --collect-all PIL --collect-all pyzbar --icon="core/vibespool-icon.ico" --add-data "core/*.ico;core" --add-data "core/*.png;core" --name "VibeSpool_Win" filament_gui.py
+        pyinstaller --clean --noconsole --windowed --onefile --hidden-import cv2 --hidden-import pystray --collect-all PIL --collect-all pyzbar --icon="core/vibespool-icon.ico" --add-data "core/*.ico;core" --add-data "core/*.png;core" --name "VibeSpool_Win" filament_gui.py
 
     # --- NEU: ECHTER WINDOWS INSTALLER (Inno Setup) ---
     - name: Inno Setup Skript generieren (Windows)

@@ -13,8 +13,11 @@ Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest
 
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
-Source: "dist\VibeSpool_Win.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist_onedir\VibeSpool_Win\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\VibeSpool"; Filename: "{app}\VibeSpool_Win.exe"

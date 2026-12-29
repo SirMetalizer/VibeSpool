@@ -404,4 +404,32 @@ def test_select_next_free_slot_auto_switches_from_lager_to_first_free_shelf():
     app.show_custom_toast.assert_called_once()
 
 
+def test_get_latest_exe_asset_prefers_installer_or_portable():
+    import io
+    import json
+    from core.logic import get_latest_exe_asset
+
+    payload = json.dumps({
+        "assets": [
+            {"name": "VibeSpool_Win.exe", "browser_download_url": "https://example.com/VibeSpool_Win.exe"},
+            {"name": "VibeSpool_Setup.exe", "browser_download_url": "https://example.com/VibeSpool_Setup.exe"},
+            {"name": "VibeSpool_Mac.zip", "browser_download_url": "https://example.com/VibeSpool_Mac.zip"},
+        ]
+    }).encode("utf-8")
+
+    class _Resp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    with patch("core.logic.urllib.request.urlopen", side_effect=lambda *a, **k: _Resp(payload)):
+        name_setup, url_setup = get_latest_exe_asset("SirMetalizer/VibeSpool", prefer_installer=True)
+        name_port, url_port = get_latest_exe_asset("SirMetalizer/VibeSpool", prefer_installer=False)
+
+    assert name_setup == "VibeSpool_Setup.exe"
+    assert url_setup.endswith("/VibeSpool_Setup.exe")
+    assert name_port == "VibeSpool_Win.exe"
+    assert url_port.endswith("/VibeSpool_Win.exe")
+
+
+
 
